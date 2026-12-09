@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "Run with sudo: sudo $0" >&2; exit 2; }
+
+RUNS_DIR="${XEGFX_RUNS_DIR:-/Library/XeGfx/desktop/runs}"
+LOGDIR="$RUNS_DIR/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$LOGDIR"
+exec > >(tee "$LOGDIR/desktop-on.log") 2>&1
+
+die() {
+  echo "xegfx-desktop-on ERROR: $*" >&2
+  exit 1
+}
+
+echo "==> 0. Holding nvmtl-allow.txt until stages and pipe are armed..."
+printf '# staging - hold off until armed\n-WindowServer\n' > /Library/GPUBundles/nvmtl-allow.txt
+chmod 644 /Library/GPUBundles/nvmtl-allow.txt
+
+echo "==> 1. Ensuring XeGfx.kext is loaded and stepping stages 1..7..."
+if ! kmutil showloaded --list-only 2>/dev/null | grep -qE "org\.watchthelight\.XeGfx[[:space:]]"; then
+  kmutil load -b org.watchthelight.XeGfx || die "kmutil load org.watchthelight.XeGfx failed"
+fi
+
+CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
+for s in 1 2 3 4 5 6 7; do
+  if [ "$CUR" -lt "$s" ]; then
+    echo "--> setting debug.xegfx_stage=$s"
+    sysctl -w "debug.xegfx_stage=$s"
+    for _ in $(seq 1 300); do
+      [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] && break
+      sleep 0.2
+    done
+    [ "$(sysctl -n debug.xegfx_running 2>/dev/null || echo 0)" = "0" ] || die "stage $s timed out"
+    CUR=$(sysctl -n debug.xegfx_stage 2>/dev/null || echo 0)
+  fi
+done
+[ "$(sysctl -n debug.xegfx_stage 2>/dev/null)" = "7" ] || die "debug.xegfx_stage did not reach 7"
+
+echo "==> 2. Checking NMXAccel, XeGfxAGDC, and XeGfxIntelFramebuffer..."
+for _ in $(seq 1 20); do ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" && break; sleep 0.25; done
+ioreg -r -c NMXAccel -d 1 | grep -q "NMXAccel" || die "NMXAccel not attached"
+kmutil showloaded --list-only 2>/dev/null | grep -qE "org\.watchthelight\.XeGfxAGDC[[:space:]]" || die "XeGfxAGDC is not loaded"
+if ! ioreg -r -c XeGfxIntelFramebuffer -d 2 | grep -q "display0"; then
+  echo "WARN: XeGfxIntelFramebuffer display0 not found; xeintelfb-starts=$(nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:xeintelfb-starts 2>/dev/null || echo unset)"
+fi
+nvram 7C436110-AB2A-4BBB-A880-FE41995C9F82:xeintelfb-starts=%00 2>/dev/null || true
+
+echo "==> 3. Enabling AGDC (xegfx_agdc + xegfx_agdc_k5)..."
+sysctl -w debug.xegfx_agdc=1
+for _ in $(seq 1 20); do
+  [ "$(sysctl -n debug.xegfx_agdc 2>/dev/null || echo 0)" = "1" ] && break
+  sleep 0.25
+done
+[ "$(sysctl -n debug.xegfx_agdc 2>/dev/null || echo 0)" = "1" ] || die "debug.xegfx_agdc failed"
+sysctl -w debug.xegfx_agdc_k5=1
+
+echo "==> 4. Arming framebuffer and display-pipe transactions..."
+sysctl -w debug.xegfx_accelfb=1
+sleep 1
+sysctl -w debug.xegfx_accelfb=3
+sleep 1
+[ "$(sysctl -n debug.xegfx_accelfb 2>/dev/null || echo 0)" = "1" ] || die "accelerator did not arm"
+sysctl -w debug.xegfx_iop=1
+[ "$(sysctl -n debug.xegfx_iop 2>/dev/null || echo 0)" = "1" ] || die "debug.xegfx_iop did not stay 1"
+
+echo "==> 5. Ensuring nvmtl-allow.txt permits WindowServer..."
+printf '# rung 3: everyone; -Name denies\n-SecurityAgent\n-loginwindow\n*\n!WindowServer\n' > /Library/GPUBundles/nvmtl-allow.txt
+chmod 644 /Library/GPUBundles/nvmtl-allow.txt
+killall -9 iconservicesagent 2>/dev/null || true
+
+echo "==> 6. Starting 5-minute WindowServer crash-loop guard..."
+cat > "$LOGDIR/guard.sh" <<'GEND'
+#!/bin/bash
+AL=/Library/GPUBundles/nvmtl-allow.txt
+GLOG="$1"
+last=$(pgrep -x WindowServer | head -1 || true)
+starts=0
+echo "$(date +%T) guard started (pid=${last:-none})" >> "$GLOG"
+for i in $(seq 1 300); do
+  sleep 1
+  now=$(pgrep -x WindowServer | head -1 || true)
+  if [ -n "$now" ] && [ "$now" != "$last" ]; then
+    starts=$((starts + 1))
+    echo "$(date +%T) WindowServer restart #$starts (pid=$now)" >> "$GLOG"
+    last="$now"
+  fi
+  if [ "$starts" -gt 2 ]; then
+    printf '# disarmed by xegfx-desktop-on guard at %s\n-WindowServer\n' "$(date)" > "$AL"
+    echo "$(date +%T) CRASH LOOP detected; wrote -WindowServer to $AL" >> "$GLOG"
+    sync
+    exit 0
+  fi
+done
+echo "$(date +%T) guard finished cleanly (restarts=$starts)" >> "$GLOG"
+sync
+GEND
+nohup bash "$LOGDIR/guard.sh" "$LOGDIR/guard.log" >/dev/null 2>&1 </dev/null &
+disown
+
+echo "==> 7. Restarting WindowServer..."
+sysctl debug.xegfx_stage debug.xegfx_agdc debug.xegfx_agdc_k5 debug.xegfx_accelfb debug.xegfx_iop debug.nmxaccel_headless || true
+sync
+old=$(pgrep -x WindowServer | head -1 || true)
+killall WindowServer 2>/dev/null || true
+sleep 3
+now=$(pgrep -x WindowServer | head -1 || true)
+if [ -z "$now" ] || [ "$now" = "$old" ]; then
+  launchctl kickstart -k system/com.apple.WindowServer
+fi
+echo "DONE: WindowServer restarted. Guard log: $LOGDIR/guard.log"

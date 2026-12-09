@@ -1,0 +1,218 @@
+#!/bin/bash
+set -u
+RP01=/_SB/PC00/RP01@60000
+PXSX=/_SB/PC00/RP01@60000/PXSX@0
+EC0=/_SB/PC00/LPCB@1f0000/EC0
+DGPU_LIST=/Library/GPUBundles/nvmtl-dgpu.txt
+AUTO_OFF=/Library/XeGfx/desktop/hybrid-auto-off
+LOG=/Users/Shared/legion-diag/legion-dgpu.log
+
+need_root() {
+    [ "$(id -u)" = 0 ] || { echo "Please run with sudo: sudo $0 $*" >&2; exit 1; }
+}
+
+lh() {
+    sysctl -w debug.legionhybrid="$*" >/dev/null || return 1
+}
+
+lh_last_val() {
+    sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | sed -E 's/.* -> 0x[0-9a-f]+ //'
+}
+
+cfg_val() {
+    lh cfg /PC00/RP01@60000 "$1" "$2" || return 1
+    sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | sed -nE 's/.*= (0x[0-9a-f]+)/\1/p'
+}
+
+cmd_status() {
+    local armed igpu_hl xeflip dgpu_hl dgpu_pci auto_mode ws_pid
+    armed=$(sysctl -n debug.legionhybrid_armed 2>/dev/null || echo "0")
+    igpu_hl=$(sysctl -n debug.nmxaccel_headless 2>/dev/null || echo "unset")
+    xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo "unset")
+    dgpu_hl=$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo "unset")
+    ws_pid=$(ps ax -o pid=,comm= 2>/dev/null | awk '$2 ~ /WindowServer$/ {print $1; exit}')
+    [ -n "$ws_pid" ] || ws_pid="none"
+    [ -e "$AUTO_OFF" ] && auto_mode="disabled ($AUTO_OFF)" || auto_mode="enabled"
+    if ioreg -r -n PXSX@0 -d 1 2>/dev/null | grep -q "\"vendor-id\" = <de100000>"; then
+        dgpu_pci="present (3:0:0, 10de:2d58)"
+    else
+        dgpu_pci="off / absent"
+    fi
+    echo "=== Legion Hybrid Dual-GPU Status ==="
+    local rtd3_en rtd3_st rtd3_off rtd3_on rtd3_rb hpd_seq
+    rtd3_en=$(sysctl -n debug.legionhybrid_rtd3_hooked 2>/dev/null || echo "0")
+    rtd3_st=$(sysctl -n debug.legionhybrid_rtd3_state 2>/dev/null || echo "unset")
+    rtd3_off=$(sysctl -n debug.legionhybrid_rtd3_off_count 2>/dev/null || echo "0")
+    rtd3_on=$(sysctl -n debug.legionhybrid_rtd3_on_count 2>/dev/null || echo "0")
+    rtd3_rb=$(sysctl -n debug.legionhybrid_rtd3_rollbacks 2>/dev/null || echo "0")
+    hpd_seq=$(sysctl -n debug.legionhybrid_hpd_seq 2>/dev/null || echo "0")
+    echo "WindowServer PID : $ws_pid"
+    echo "iGPU headless    : $igpu_hl (0 = owns desktop)"
+    echo "iGPU xeflip      : $xeflip"
+    echo "LegionHybrid arm : $armed"
+    echo "RTX 5070 PCI     : $dgpu_pci"
+    echo "NVAccel headless : $dgpu_hl (0 = external display, 1 = headless offload)"
+    echo "dGPU iop_flip    : $(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo unset)"
+    echo "dGPU iop_ok/flips: $(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0) / $(sysctl -n debug.nvaccel_iop_flips 2>/dev/null || echo 0)"
+    echo "dGPU RTD3 (0W)   : hooked=$rtd3_en state=D${rtd3_st} (off=$rtd3_off on=$rtd3_on rollbacks=$rtd3_rb hpd_gpe=$hpd_seq)"
+    echo "Boot auto-dGPU   : $auto_mode"
+    echo "dGPU app list ($DGPU_LIST):"
+    if [ -f "$DGPU_LIST" ]; then
+        grep -v "^#" "$DGPU_LIST" | awk 'NF{print "  - " $0}'
+    else
+        echo "  (missing)"
+    fi
+}
+
+cmd_on() {
+    need_root "$@"
+    mkdir -p "$(dirname "$LOG")"
+    echo "== $(date "+%F %T") legion-dgpu on ==" >> "$LOG"
+    [ "$(sysctl -n debug.legionhybrid_armed 2>/dev/null || echo 0)" = "1" ] || {
+        echo "ABORT: debug.legionhybrid_armed != 1" | tee -a "$LOG"; exit 3
+    }
+    ioreg -r -c XeGfxIntelFramebuffer -d 1 2>/dev/null | grep -q "\"IOFBDependentIndex\" = 0" || {
+        echo "ABORT: XeGfxIntelFramebuffer does not own display0" | tee -a "$LOG"; exit 4
+    }
+    if lh nv 2>/dev/null && sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | grep -q ": yes"; then
+        echo "RTX 5070 already on PCI" | tee -a "$LOG"
+        return 0
+    fi
+    lh eval "$EC0" REJF 2
+    local r2; r2=$(lh_last_val)
+    [ "$r2" = "0x0" ] || { echo "ABORT: EC HPFF REJF(2)=$r2 != 0x0" | tee -a "$LOG"; exit 5; }
+    lh eval "$RP01" GPPR
+    local gppr; gppr=$(lh_last_val)
+    [ "$gppr" = "0x1" ] || { echo "ABORT: RP01 GPPR=$gppr != 0x1" | tee -a "$LOG"; exit 5; }
+    lh eval "$RP01" PSTA
+    local psta; psta=$(lh_last_val)
+    [ "$psta" = "0x0" ] || { echo "ABORT: RP01 PSTA=$psta != 0x0" | tee -a "$LOG"; exit 5; }
+    local lsts; lsts=$(cfg_val 0x52 2)
+    [ -n "$lsts" ] && [ $(( lsts & 0x2000 )) -eq 0 ] || { echo "ABORT: DLLA already set (LSTS=$lsts)" | tee -a "$LOG"; exit 5; }
+
+    lh ldis 0
+    local lctl; lctl=$(cfg_val 0x50 2)
+    [ -n "$lctl" ] && [ $(( lctl & 0x0010 )) -eq 0 ] || { echo "ABORT: LDIS clear failed (LCTL=$lctl)" | tee -a "$LOG"; exit 5; }
+    lh eval "$RP01" PON_
+    lh eval "$RP01" L23D
+
+    local ok=0 i v
+    for i in $(seq 1 20); do
+        v=$(cfg_val 0x52 2)
+        if [ -n "$v" ] && [ $(( v & 0x2000 )) -ne 0 ]; then
+            ok=1
+            echo "DLLA=1 at poll #$i (LSTS=$v)" | tee -a "$LOG"
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$ok" -eq 0 ]; then
+        echo "ROLLBACK: DLLA=0 after 2.0s -> immediate DL23/POFF/ldis 1" | tee -a "$LOG"
+        lh eval "$RP01" DL23 || true
+        lh eval "$RP01" POFF || true
+        lh ldis 1 || true
+        exit 6
+    fi
+
+    local saved_xeflip
+    saved_xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0)
+    if [ "$saved_xeflip" = "1" ]; then
+        sysctl -w debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-nv-starts 2>/dev/null || true
+    nvram -d nullmoth-nv-starts 2>/dev/null || true
+    lh rescan
+    local rc=7
+    for i in $(seq 1 25); do
+        if lh nv 2>/dev/null && sysctl -n debug.legionhybrid_log | awk 'NF{line=$0} END{print line}' | grep -q ": yes"; then
+            echo "RTX 5070 enumerated on PCI (poll #$i)" | tee -a "$LOG"
+            rc=0
+            break
+        fi
+        sleep 0.2
+    done
+    if [ "$saved_xeflip" = "1" ]; then
+        sysctl -w debug.nvaccel_xeflip=1 >/dev/null 2>&1 || true
+    fi
+    if [ "$rc" -eq 0 ]; then
+        local j hl iop iok ifail iflips
+        for j in $(seq 1 35); do
+            hl=$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo "")
+            if [ "$hl" = "1" ]; then
+                echo "RTX 5070 in headless offload mode (no external display)" | tee -a "$LOG"
+                break
+            fi
+            iop=$(sysctl -n debug.nvaccel_iop 2>/dev/null || echo 0)
+            iok=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)
+            if [ "$hl" = "0" ] && [ "$iop" = "1" ] && [ "$iok" -gt 0 ]; then
+                if [ "$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)" != "1" ]; then
+                    sysctl -w debug.nvaccel_iop_flip=1 >/dev/null 2>&1 || true
+                    sleep 2
+                    ifail=$(sysctl -n debug.nvaccel_iop_fail 2>/dev/null || echo 0)
+                    if [ "$ifail" -gt 0 ]; then
+                        sysctl -w debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
+                        echo "WARNING: nvaccel_iop_flip caused fail=$ifail, reverted to 0" | tee -a "$LOG"
+                    else
+                        iflips=$(sysctl -n debug.nvaccel_iop_flips 2>/dev/null || echo 0)
+                        echo "External display zero-copy flip ARMED (nvaccel_iop_flip=1, iop_ok=$iok, flips=$iflips)" | tee -a "$LOG"
+                    fi
+                fi
+                break
+            fi
+            sleep 1
+        done
+    fi
+    if [ "$rc" -eq 0 ]; then
+        /usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 >/dev/null 2>&1 || true
+        case " $(sysctl -n kern.bootargs 2>/dev/null || true) " in
+            *" nvrtd3=1 "*)
+                mkdir -p /Library/XeGfx/desktop
+                touch /Library/XeGfx/desktop/rtd3-on
+                lh nv >/dev/null 2>&1 || true
+                echo "RTD3 active in boot-args: marked /Library/XeGfx/desktop/rtd3-on" | tee -a "$LOG"
+                ;;
+            *)
+                rm -f /Library/XeGfx/desktop/rtd3-on
+                ;;
+        esac
+        killall -9 avconferenced SidecarDisplayAgent 2>/dev/null || true
+    fi
+    [ "$rc" -eq 0 ] || echo "WARNING: DLLA=1 but NV device not visible after rescan" | tee -a "$LOG"
+    return "$rc"
+}
+
+case "${1:-status}" in
+status)
+    cmd_status ;;
+on)
+    cmd_on "$@" ;;
+wake)
+    echo "Waking RTX 5070 from RTD3 D3cold -> D0..."
+    /Library/XeGfx/desktop/xegfx-displayd --wake-dgpu && echo "RTX 5070 is awake in D0." ;;
+auto-on)
+    need_root "$@"
+    rm -f "$AUTO_OFF"
+    echo "Boot auto-dGPU enabled (removed $AUTO_OFF)" ;;
+auto-off)
+    need_root "$@"
+    mkdir -p "$(dirname "$AUTO_OFF")"
+    touch "$AUTO_OFF"
+    echo "Boot auto-dGPU disabled (created $AUTO_OFF); battery pure-iGPU mode on next boot" ;;
+add)
+    need_root "$@"
+    [ -n "${2:-}" ] || { echo "Usage: sudo $0 add <ProcessName>" >&2; exit 2; }
+    grep -Fxq "$2" "$DGPU_LIST" 2>/dev/null || echo "$2" >> "$DGPU_LIST"
+    echo "Added \"$2\" to $DGPU_LIST" ;;
+remove)
+    need_root "$@"
+    [ -n "${2:-}" ] || { echo "Usage: sudo $0 remove <ProcessName>" >&2; exit 2; }
+    tmp=$(mktemp)
+    grep -Fxv "$2" "$DGPU_LIST" > "$tmp" || true
+    cat "$tmp" > "$DGPU_LIST"
+    rm -f "$tmp"
+    echo "Removed \"$2\" from $DGPU_LIST" ;;
+*)
+    echo "Usage: $0 status | on | wake | auto-on | auto-off | add <AppName> | remove <AppName>" >&2
+    exit 2 ;;
+esac

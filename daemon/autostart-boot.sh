@@ -1,0 +1,219 @@
+#!/bin/bash
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+D=/Library/XeGfx/desktop
+RUNS_DIR="${XEGFX_RUNS_DIR:-$D/runs}"
+L=$D/autostart.log
+log() { echo "$(date "+%F %T") $*" >> "$L"; }
+off() { touch "$D/autostart-off"; log "autostart switched OFF: $*"; sync; exit 0; }
+
+parse_etime_sec() {
+  local raw="${1// /}"
+  local days=0 rest="$raw"
+  [ -n "$raw" ] || return 1
+  if [[ "$raw" == *-* ]]; then
+    days="${raw%%-*}"
+    rest="${raw#*-}"
+  fi
+  [[ "$days" =~ ^[0-9]+$ ]] || return 1
+  local IFS=:
+  local -a parts
+  read -ra parts <<< "$rest"
+  local h=0 m=0 s=0
+  if [ "${#parts[@]}" -eq 3 ]; then
+    h="${parts[0]}"; m="${parts[1]}"; s="${parts[2]}"
+  elif [ "${#parts[@]}" -eq 2 ]; then
+    m="${parts[0]}"; s="${parts[1]}"
+  else
+    return 1
+  fi
+  [[ "$h" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ && "$s" =~ ^[0-9]+$ ]] || return 1
+  echo $(( 10#$days * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
+
+boot_age_sec() {
+  local etime sec boot_sec now_sec
+  etime=$(ps -o etime= -p 1 2>/dev/null | tr -d "[:space:]")
+  if sec=$(parse_etime_sec "$etime"); then
+    echo "$sec"
+    return 0
+  fi
+  boot_sec=$(sysctl -n kern.boottime 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="sec" && $(i+1)=="=") {gsub(/[^0-9]/,"",$(i+2)); print $(i+2); exit}}')
+  if [[ "$boot_sec" =~ ^[0-9]+$ ]] && [ "$boot_sec" -gt 0 ]; then
+    now_sec=$(date +%s)
+    echo $((now_sec - boot_sec))
+    return 0
+  fi
+  echo 0
+}
+
+mkdir -p "$D" "$RUNS_DIR"
+rm -f /Library/GPUBundles/nvmtl/xe-live 2>/dev/null || true
+[ -f "$L" ] && tail -400 "$L" > "$L.tmp" 2>/dev/null && mv -f "$L.tmp" "$L"
+log "boot $(sysctl -n kern.boottime 2>/dev/null | sed -E 's/.*\} //')"
+
+# Gate 1: explicit disable file
+[ -e "$D/autostart-off" ] && { log "off ($D/autostart-off exists): nothing done"; exit 0; }
+# Gate 2: Safe Mode
+[ "$(sysctl -n kern.safeboot 2>/dev/null || echo 0)" = "1" ] && { log "Safe Mode: nothing done"; exit 0; }
+# Gate 3: boot-arg opt-out
+case " $(sysctl -n kern.bootargs 2>/dev/null || true) " in
+  *" -xegfxnoauto "*) log "boot-arg -xegfxnoauto: nothing done"; exit 0 ;;
+  *" -nvoff "*) log "boot-arg -nvoff: nothing done"; exit 0 ;;
+esac
+# Gate 4: only proceed when XeGfxIntelFB is actually loaded
+if ! kmutil showloaded --list-only 2>/dev/null | grep -F 'org.watchthelight.XeGfxIntelFB (' > /dev/null; then
+  log "XeGfxIntelFB not loaded in this boot: nothing done"; exit 0
+fi
+# Gate 5: crash/hang loop breaker across reboots
+if [ "$(nvram xegfx-auto-pending 2>/dev/null | cut -f2)" = "1" ]; then
+  nvram xegfx-auto-pending=0 2>/dev/null || true
+  off "previous automatic start was never confirmed (hang, panic, or hard reset)"
+fi
+
+for _ in $(seq 1 240); do
+  pgrep -x WindowServer > /dev/null && break
+  sleep 0.5
+done
+for _ in $(seq 1 240); do
+  ioreg -r -c XeGfxIntelFramebuffer -d 2 2>/dev/null | grep -F 'display0' > /dev/null && break
+  sleep 0.5
+done
+ioreg -r -c XeGfxIntelFramebuffer -d 2 2>/dev/null | grep -F 'display0' > /dev/null || {
+  log "display0 not present on XeGfxIntelFramebuffer within 120s: nothing done"
+  exit 0
+}
+
+while true; do
+  boot_age=$(boot_age_sec)
+  [ "${boot_age:-0}" -ge 25 ] && break
+  sleep 1
+done
+
+ws_stable=""
+for _ in $(seq 1 6); do
+  ws1=$(pgrep -x WindowServer | head -1 || true)
+  sleep 3
+  ws2=$(pgrep -x WindowServer | head -1 || true)
+  if [ -n "$ws1" ] && [ "$ws1" = "$ws2" ]; then
+    ws_stable="$ws2"
+    break
+  fi
+done
+if [ -z "$ws_stable" ]; then
+  log "WindowServer did not stabilize across 3s window (boot_age=$(boot_age_sec)s): skipped"
+  exit 0
+fi
+
+boot_age=$(boot_age_sec)
+cu=$(stat -f %Su /dev/console 2>/dev/null || echo "")
+case "$cu" in
+  ""|root|_windowserver|_*) ;;
+  *)
+    if [ "${boot_age:-999}" -gt 120 ]; then
+      log "$cu logged in at boot_age=${boot_age}s (>120s): skipped to avoid log out"
+      exit 0
+    fi
+    log "$cu auto-logged in at boot_age=${boot_age}s (<=120s): proceeding to enable iGPU acceleration"
+    ;;
+esac
+
+[ -x /usr/local/bin/xegfx-desktop-on ] || { log "missing /usr/local/bin/xegfx-desktop-on"; exit 0; }
+
+nvram xegfx-auto-pending=1 2>/dev/null || true
+log "boot_age=${boot_age}s cu=${cu:-none} ws=${ws_stable} starting /usr/local/bin/xegfx-desktop-on"
+if ! XEGFX_RUNS_DIR="$RUNS_DIR" /usr/local/bin/xegfx-desktop-on > /dev/null 2>&1; then
+  nvram xegfx-auto-pending=0 2>/dev/null || true
+  log "xegfx-desktop-on exited non-zero; left autostart enabled for next boot"
+  exit 0
+fi
+
+frames=0
+latest_run=""
+ws_poll=""
+for _ in $(seq 1 30); do
+  sleep 1
+  frames=$(sysctl -n debug.xegfx_iop_ok_h4 2>/dev/null || echo 0)
+  latest_run=$(ls -1dt "$RUNS_DIR"/* 2>/dev/null | head -1)
+  ws_poll=$(pgrep -x WindowServer | head -1 || true)
+  if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_poll" ]; then
+    break
+  fi
+done
+sleep 5
+frames=$(sysctl -n debug.xegfx_iop_ok_h4 2>/dev/null || echo 0)
+ws_after=$(pgrep -x WindowServer | head -1 || true)
+if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "$ws_after" = "$ws_poll" ] && ! grep -q "CRASH LOOP" "$latest_run/guard.log" 2>/dev/null; then
+  nvram xegfx-auto-pending=0 2>/dev/null || true
+  log "confirmed: $frames frames on panel (run $(basename "$latest_run"))"
+  case " $(sysctl -n kern.bootargs 2>/dev/null || true) " in
+    *" -xegfxnoflip "*) log "flip: boot-arg -xegfxnoflip, left off" ;;
+    *)
+      if [ -e "$D/xeflip-off" ]; then
+        log "flip: $D/xeflip-off exists, left off"
+      else
+        ws=$(pgrep -x WindowServer | head -1 || true)
+        f0=$(sysctl -n debug.xegfx_iop_fail 2>/dev/null || echo 0)
+        sysctl -w debug.nvaccel_xeflip=1 > /dev/null 2>&1 || true
+        g=$(sysctl -n debug.nvaccel_xeflip_ggtt 2>/dev/null || echo "")
+        case "$g" in
+          [1-4]" slot(s)"*)
+            log "flip ON: $g"
+            sleep 10
+            ws2=$(pgrep -x WindowServer | head -1 || true)
+            f1=$(sysctl -n debug.xegfx_iop_fail 2>/dev/null || echo 0)
+            fl=$(sysctl -n debug.nvaccel_xeflip_flips 2>/dev/null || echo 0)
+            cp=$(sysctl -n debug.nvaccel_xeflip_copied 2>/dev/null || echo 0)
+            if [ "$ws2" != "$ws" ] || [ "${f1:-0}" != "${f0:-0}" ]; then
+              sysctl -w debug.nvaccel_xeflip=0 > /dev/null 2>&1 || true
+              touch "$D/xeflip-off"
+              log "flip switched OFF: WS $ws -> ${ws2:-none}, fail ${f0:-?} -> ${f1:-?}"
+            else
+              log "flip confirmed: $fl flipped, $cp copied in 10s"
+            fi
+            ;;
+          *)
+            sysctl -w debug.nvaccel_xeflip=0 > /dev/null 2>&1 || true
+            log "flip: no slot placed ($g), left off"
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ ! -e "$D/hybrid-auto-off" ] && [ -x /usr/local/bin/legion-dgpu ]; then
+    sleep 8
+    boot_age=$(boot_age_sec)
+    log "hybrid: xeflip confirmed +8s settle, auto-enabling RTX 5070 at boot_age=${boot_age}s (legion-dgpu on)"
+    if /usr/local/bin/legion-dgpu on >> "$L" 2>&1; then
+      sleep 3
+      hl=$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo 1)
+      marks=$(sysctl -n debug.nvaccel_surface_gpu_marks 2>/dev/null || echo 0)
+      cu_now=$(stat -f %Su /dev/console 2>/dev/null || echo "")
+      case "$cu_now" in
+        ""|root|_windowserver|_*)
+          if [ "$hl" = "0" ] && [ "${marks:-0}" -eq 0 ]; then
+            log "hybrid: external display at loginwindow has marks=0 (null compositor); refreshing WindowServer once"
+            sysctl -w debug.nvaccel_xeflip=0 debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
+            nvram xeintelfb-starts=%00 2>/dev/null || true
+            launchctl kickstart -k system/com.apple.WindowServer >/dev/null 2>&1 || killall -9 WindowServer 2>/dev/null || true
+            killall -9 loginwindow SecurityAgent 2>/dev/null || true
+            for _ in $(seq 1 20); do
+              sleep 1
+              m2=$(sysctl -n debug.nvaccel_surface_gpu_marks 2>/dev/null || echo 0)
+              [ "${m2:-0}" -gt 0 ] && break
+            done
+            sleep 2
+            [ ! -e "$D/xeflip-off" ] && sysctl -w debug.nvaccel_xeflip=1 >/dev/null 2>&1 || true
+            sysctl -w debug.nvaccel_iop_flip=1 >/dev/null 2>&1 || true
+            log "hybrid: loginwindow WindowServer refresh done (marks=$(sysctl -n debug.nvaccel_surface_gpu_marks 2>/dev/null || echo 0))"
+          fi
+          ;;
+      esac
+    else
+      log "hybrid: legion-dgpu on failed (staying on iGPU)"
+    fi
+  fi
+else
+  nvram xegfx-auto-pending=0 2>/dev/null || true
+  off "unconfirmed after 30s+5s (frames=${frames:-0}, ws=${ws_poll:-none}->${ws_after:-none}, run=${latest_run:-none})"
+fi
+sync

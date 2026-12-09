@@ -1,0 +1,51 @@
+#!/bin/bash
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+LOG=/Users/Shared/legion-diag/shutdown-trace.log
+mkdir -p /Users/Shared/legion-diag
+[ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 600 ] && tail -n 400 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+
+SLP=""
+log() { echo "$(date '+%F %T') [pid=$$] $*" >> "$LOG"; }
+
+on_shutdown() {
+  [ -n "$SLP" ] && kill "$SLP" 2>/dev/null || true
+  local xf0 if0 xfh0 xfi0 ifh0 xf1 if1 xfh1 xfi1 ifh1
+  xf0=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo -1)
+  if0=$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo -1)
+  xfh0=$(sysctl -n debug.nvaccel_xeflip_homes 2>/dev/null || echo 0)
+  xfi0=$(sysctl -n debug.nvaccel_xeflip_idle_homes 2>/dev/null || echo 0)
+  ifh0=$(sysctl -n debug.nvaccel_iop_flip_home 2>/dev/null || echo 0)
+  log "SIGTERM-START xeflip=$xf0 iop_flip=$if0 xf_homes=$xfh0 xf_idle=$xfi0 iop_home=$ifh0"
+
+  # 1. Disarm zero-copy scanout on both Intel eDP and NVIDIA DP/HDMI and accelerate xeflip slot release to 100ms
+  sysctl -w debug.nvaccel_iop_flip=0 debug.nvaccel_xeflip_idle_ms=100 debug.nvaccel_xeflip=0 >/dev/null 2>&1 || true
+  nvram xeintelfb-starts=%00 >/dev/null 2>&1 || true
+
+  # 2. Terminate SIGTERM-deaf helper processes that otherwise trigger 20s launchd ExitTimeOut shutdownStalls
+  pkill -9 -f "mediaremote-adapter\.pl|MediaRemoteAdapterTestClient|SafeEjectGPUService" 2>/dev/null || true
+
+  # 3. Give xfIdle (100ms) and WindowServer one VBlank window (~250ms) to home both scanouts and unpin GGTT/BAR1 surfaces
+  sleep 0.25
+
+  xf1=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo -1)
+  if1=$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo -1)
+  xfh1=$(sysctl -n debug.nvaccel_xeflip_homes 2>/dev/null || echo 0)
+  xfi1=$(sysctl -n debug.nvaccel_xeflip_idle_homes 2>/dev/null || echo 0)
+  ifh1=$(sysctl -n debug.nvaccel_iop_flip_home 2>/dev/null || echo 0)
+  log "SIGTERM-DONE  xeflip=$xf1 iop_flip=$if1 xf_homes=$xfh1 xf_idle=$xfi1 iop_home=$ifh1"
+  sync
+  exit 0
+}
+
+trap on_shutdown TERM INT
+if [ "$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0)" = "1" ]; then
+  sysctl -w debug.nvaccel_xeflip_idle_ms=1000 >/dev/null 2>&1 || true
+fi
+log "DAEMON-ARMED boot=$(sysctl -n kern.boottime 2>/dev/null | tr -d '\n') xeflip=$(sysctl -n debug.nvaccel_xeflip 2>/dev/null || echo 0) iop_flip=$(sysctl -n debug.nvaccel_iop_flip 2>/dev/null || echo 0)"
+
+while :; do
+  sleep 86400 &
+  SLP=$!
+  wait "$SLP" 2>/dev/null || true
+  SLP=""
+done
