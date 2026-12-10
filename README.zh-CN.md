@@ -8,9 +8,9 @@
 
 ## 仓库结构
 
-- **kext/**（`com.kslengyu.LegionHybrid`，`0.3.0`）：提供 `EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 超时回滚、PCI 重枚举，以及 `NVRM` `nvrtd3=1` 实验性 `IOACPIPlatformDevice` 桥接。
-- **daemon/**（`com.kslengyu.legionhybrid.*`）：包含 **xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**（安装前会自动卸载旧版 `org.local.xegfx-*` 服务）。
-- **patches/**：**hybrid_plugin_wip.patch**（针对 `WTLIntelGfx` `plugin/` 的双显 `NVRMNVDAFramebuffer` 检测、`WindowServer` 弱设备回退与 RTD3 唤醒补丁）。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.3.1**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举，以及 `NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` 哑客户端过滤，用于 `nvrtd3=1`。
+- `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
+- `patches/`：**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 双显与 RTD3 协同补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
 ## 前置依赖
 
@@ -34,19 +34,23 @@ sudo bash daemon/install.sh
 
 ## 实机已验证状态
 
-- 冷启动独显热插拔（`legion-dgpu on`）：`DLLA=1 at poll #1`，poll #4 枚举出 `10de:2d58`，外接 `2560x1440 @ 200 Hz` 与内建 `1920x1200 @ 165 Hz` HiDPI 同时点亮；连续 5 次 `shutdown -r now` 断联耗时 `9.26 s`、`2.63 s`、`10.30 s`、`12.09 s`、`13.61 s`，`0` `.shutdownStall`、`0` Panic。
-- **xegfx-displayd** 的闲置 301 秒 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机日志验证。
+- 冷启动独显热插拔（`legion-dgpu on`）：`DLLA=1 at poll #1`，poll #4 枚举出 `10de:2d58`，外接 `2560x1440 @ 200 Hz` 与内建 `1920x1200 @ 165 Hz` HiDPI 同时点亮。
+- 无外屏冷启动护栏：**autostart-boot.sh** 等待 `boot_age >= 85` 秒，且上电期间临时清零 `debug.legioncpu.{hwp,hwpcheck}`，绕开 `66` 秒 `LegionCpuPower` `mp_rv_action (19/20)` 竞态，开机 `171.8` 秒自动进入 `D3cold`。
+- 拔外屏退 `0 W`（`D3cold`）与按需唤醒：**LegionHybrid 0.3.1** 下拔掉外屏在 `281.4` 秒自动退回 `D3cold`，期间不重启 `WindowServer`；拉起 Metal 或 `OBS` 在 `530–533 ms` 唤醒，退出闲置约 `60` 秒回落 `D3cold`（实测 `off=5`、`on=4`、`rollbacks=0`）。
+- `D3cold` 关机前唤醒：**shutdown-quiesce.sh** 在 `SIGTERM` 检测到 `rtd3=3` 时先执行 `xegfx-displayd --wake-d0`，消除 `186` 秒 `watchdogd` 关机卡死（`D3cold` 下 `shutdown -r now` 约 `37` 秒完成重启）。
+- 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
+- **xegfx-displayd** 的闲置 `301` 秒 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证。
 
-## 已知问题与待验证项
+## 已知局限与待验证项
 
-- **LegionHybrid 0.3.0** 的 `RTD3` 动态 0W（`D0 <-> D3cold`）已在无外屏启动后跑通 3 轮断电/唤醒闭环（`off=3`、`on=3`、`rollbacks=0`，唤醒 `531-539 ms`），包含 `D3cold` 下直接拉起 Metal 负载（`bench_mtl` `ws_quads 60.00 ms`）与插回外接 DP 热唤醒（恢复 `200.0 Hz`、`nvaccel_iop_flip=1`）。
-- **patches/hybrid_plugin_wip.patch** 已对齐 `WTLIntelGfx` `v0.5`（`803a0ff`）并完成 `NVMTLDriver` / `XeMTLDriver` 编译校验；已插外屏拔掉后重进 `D3cold`、OBS 录制掉帧确认以及随航 + 双屏在 `v0.5` 上的重载拖动尚待验证。
-- 无外屏冷启动 `boot_age=66s` 自动上电阶段发生过 1 次 `LegionCpuPower`（`0.4.2`）`mp_rv_action (19/20)` Panic；开机稳态后手动上电及 3 轮 `D3cold/D0` 循环无异常。
+- 当前在 `D3cold` 状态下直接插回外接显示器唤醒的半程热拔插尚未在 `0.3.1` 栈上重新端到端复测。
+- **patches/nvencvt_pci_class_rtd3.patch** 已在 `mickys/nvenc`（`2aabcab`）实测通过 `D3cold` 冷启动 `OBS` 注册 `org.nvenc.videoencoder.{avc,hevc}`，但实际点击录制出片与窗口最小化阶梯/隐藏问题未在最终版本复测。
 - RTX 5070 DP/HDMI 音频（`10de:22eb`）未接通；整机 S3/S0ix 睡眠关闭（`pmset sleep 0`）；外接屏 10-bit/HDR/VRR 保持关闭。
 
 ## 署名与许可证
 
 - `watchthelight`（[watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)）：原 `LegionHybrid` ACPI/PCI 基础实现（`BSD-2-Clause`）。
-- `KSLengYu`：**LegionHybrid 0.3.0** 硬件安全护栏与 RTD3 桥接、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
+- `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
+- `KSLengYu`：**LegionHybrid 0.3.1** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
-本仓库代码按 **BSD-2-Clause** 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/hybrid_plugin_wip.patch** 合入 `WTLIntelGfx/plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。
+本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/hybrid_plugin_wip.patch** 合入 `WTLIntelGfx/plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。

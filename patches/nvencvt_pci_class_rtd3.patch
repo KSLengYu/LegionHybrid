@@ -1,0 +1,66 @@
+diff --git a/src/rm.c b/src/rm.c
+index a796ab8..9ffb543 100644
+--- a/src/rm.c
++++ b/src/rm.c
+@@ -8,6 +8,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ #include "nv_escape.h"
+ #include "class/cl0005.h"
+ #include "class/cl0000.h"
+@@ -112,9 +113,31 @@ NV_STATUS rm_ctrl(Rm *rm, NvHandle obj, NvU32 cmd, void *params, NvU32 size)
+     return p.status;
+ }
+ 
++static void rm_wake_rtd3_if_needed(void)
++{
++    int st = 0; size_t sz = sizeof st;
++    if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) != 0 || st == 0) return;
++    io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
++    if (!nvr) return;
++    io_connect_t conn = 0;
++    if (IOServiceOpen(nvr, mach_task_self(), 0, &conn) == KERN_SUCCESS && conn) {
++        for (int i = 0; i < 60; i++) {
++            usleep(50000);
++            sz = sizeof st;
++            if (sysctlbyname("debug.legionhybrid_rtd3_state", &st, &sz, NULL, 0) == 0 && st == 0) {
++                usleep(180000);
++                break;
++            }
++        }
++        IOServiceClose(conn);
++    }
++    IOObjectRelease(nvr);
++}
++
+ int rm_open(Rm *rm)
+ {
+     bool v = rm->verbose; memset(rm, 0, sizeof *rm); rm->verbose = v;
++    rm_wake_rtd3_if_needed();
+     rm->ctl = open_conn_fd(0, &rm->ctlFd); rm->dev = open_conn_fd(1, &rm->devFd);
+     if (!rm->ctl || !rm->dev) { fprintf(stderr, "rm: no NVAccel/NVRM user client\n"); return -1; }
+     if (rm_esc(rm, rm->ctl, NV_ESC_CARD_INFO, &rm->card, sizeof rm->card) || !rm->card.valid) { fprintf(stderr, "rm: card info failed\n"); return -1; }
+diff --git a/vt/nvencvt.c b/vt/nvencvt.c
+index a41860b..a4ccaa5 100644
+--- a/vt/nvencvt.c
++++ b/vt/nvencvt.c
+@@ -937,12 +937,15 @@ static int pci_gpu_kind(void)
+     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &it) != KERN_SUCCESS) return -1;
+     while ((d = IOIteratorNext(it))) {
+         CFTypeRef ven = IORegistryEntryCreateCFProperty(d, CFSTR("vendor-id"), NULL, 0), dev = IORegistryEntryCreateCFProperty(d, CFSTR("device-id"), NULL, 0);
+-        unsigned v = 0, id = 0;
++        CFTypeRef cls = IORegistryEntryCreateCFProperty(d, CFSTR("class-code"), NULL, 0);
++        unsigned v = 0, id = 0, cc = 0;
+         if (ven && CFGetTypeID(ven) == CFDataGetTypeID() && CFDataGetLength(ven) >= 2) CFDataGetBytes(ven, CFRangeMake(0, 2), (UInt8 *)&v);
+         if (dev && CFGetTypeID(dev) == CFDataGetTypeID() && CFDataGetLength(dev) >= 2) CFDataGetBytes(dev, CFRangeMake(0, 2), (UInt8 *)&id);
++        if (cls && CFGetTypeID(cls) == CFDataGetTypeID() && CFDataGetLength(cls) >= 3) CFDataGetBytes(cls, CFRangeMake(0, 3), (UInt8 *)&cc);
+         if (ven) CFRelease(ven);
+         if (dev) CFRelease(dev);
+-        if (v == 0x10de && found < 1) {
++        if (cls) CFRelease(cls);
++        if (v == 0x10de && found < 1 && ((cc >> 16) == 0x03 || cc == 0)) {
+             // GB20x (RTX 50) is NullMoth's device-id block 0x2b00-0x2fff; decoders only (NullMoth has encoders there)
+             found = id >= 0x2600 && id <= 0x28ff ? GPU_ADA : id >= 0x1f80 && id <= 0x1fff ? GPU_TU117
+                   : id >= 0x2200 && id <= 0x25ff ? GPU_AMPERE : id >= 0x2b00 && id <= 0x2fff ? GPU_BLACKWELL : GPU_NONE;

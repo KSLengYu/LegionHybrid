@@ -8,9 +8,9 @@ Source and build scripts only; no prebuilt `.kext` or Mach-O binaries are includ
 
 ## Repository layout
 
-- **kext/** (`com.kslengyu.LegionHybrid`, `0.3.0`): XNU kext for EC `REJF(2)` / `RP01` `LDIS` guards, `PON_`/`L23D` power-on with 2.0 s `DLLA` rollback, PCI rescan, and an experimental `IOACPIPlatformDevice` bridge for `NVRM` `nvrtd3=1`.
-- **daemon/** (`com.kslengyu.legionhybrid.*`): **xegfx-displayd.m**, **legion-dgpu**, **xegfx-desktop-on**, **autostart-boot.sh**, **shutdown-quiesce.sh**, LaunchDaemon plists, and **install.sh** / **uninstall.sh** (unloads legacy `org.local.xegfx-*` daemons before installing).
-- **patches/**: **hybrid_plugin_wip.patch** against `WTLIntelGfx` `plugin/` for dual-display `NVRMNVDAFramebuffer` detection, `WindowServer` weak-device fallback, and RTD3 wake coordination.
+- `kext/` (`com.kslengyu.LegionHybrid`, **0.3.1**): EC `REJF(2)` / `RP01` `LDIS` guards, `PON_`/`L23D` power-on with 2.0 s `DLLA` rollback, PCI rescan, and `RTD3` runtime hooks (`NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` dummy-client filter) for `nvrtd3=1`.
+- `daemon/` (`com.kslengyu.legionhybrid.*`): **xegfx-displayd.m**, **legion-dgpu**, **xegfx-desktop-on**, **autostart-boot.sh**, **shutdown-quiesce.sh**, LaunchDaemon plists, and **install.sh** / **uninstall.sh**.
+- `patches/`: **hybrid_plugin_wip.patch** (`WTLIntelGfx` `plugin/` dual-display/RTD3 patch) and **nvencvt_pci_class_rtd3.patch** (`mickys/nvenc` PCI `class-code` filter + `D3cold` wake in `rm_open()`).
 
 ## Requirements
 
@@ -34,19 +34,23 @@ sudo bash daemon/install.sh
 
 ## Observed status on test hardware
 
-- Cold-boot dGPU bring-up (`legion-dgpu on`): `DLLA=1 at poll #1`, PCI `10de:2d58` enumerated at poll #4, external `2560x1440 @ 200 Hz` + internal `1920x1200 @ 165 Hz` HiDPI online; 5 consecutive `shutdown -r now` runs finished in `9.26 s`, `2.63 s`, `10.30 s`, `12.09 s`, `13.61 s` with `0` `.shutdownStall` and `0` panics.
-- Idle OLED 0-nit panel blanking (`debug.xeintelfb_blank=1`) verified in **xegfx-displayd** after 301 s idle with wake on input.
+- Cold-boot dGPU bring-up (**legion-dgpu** `on`): `DLLA=1 at poll #1`, PCI `10de:2d58` enumerated at poll #4, external `2560x1440 @ 200 Hz` + internal `1920x1200 @ 165 Hz` HiDPI online.
+- Headless cold-boot guard: waiting `boot_age >= 85` s in **autostart-boot.sh** and zeroing `debug.legioncpu.{hwp,hwpcheck}` around dGPU bring-up clears the `66 s` `LegionCpuPower` `mp_rv_action (19/20)` boot race and settles into `D3cold` at `171.8 s`.
+- Unplug to `0 W` (`D3cold`) and on-demand wake: with **LegionHybrid** `0.3.1`, unplugging the external display enters `D3cold` at `281.4 s` without restarting `WindowServer`; Metal / `OBS` wakes `10de:2d58` in `530–533 ms` and returns to `D3cold` after `~60 s` idle (`off=5`, `on=4`, `rollbacks=0`).
+- `D3cold` shutdown guard: **shutdown-quiesce.sh** invokes `xegfx-displayd --wake-d0` on `SIGTERM` when `rtd3=3`, clearing the `186 s` `watchdogd` kernel shutdown stall (`37 s` full `shutdown -r now` turnaround).
+- Benchmarks and stress on **v0.5**: 3-display Sidecar drag `198–199 FPS` (external) / `163.47 FPS` (internal); Geekbench 7 Metal `12,075` (Xe) / `90,524` (RTX 5070); `I-116` 45 s load `23` passes at `109 W` / `102 C` with `0` drops.
+- Idle OLED 0-nit panel blanking (`debug.xeintelfb_blank=1`) verified in **xegfx-displayd** after 301 s idle.
 
-## Known issues and unverified work
+## Known issues and limitations
 
-- `RTD3` dynamic 0W (`D0 <-> D3cold`) cycling in **LegionHybrid 0.3.0** passed 3 consecutive headless off/on cycles (`off=3`, `on=3`, `rollbacks=0`, wake `531-539 ms`) including Metal offload (`bench_mtl` `ws_quads 60.00 ms`) and external DP hotplug from `D3cold` (`200.0 Hz`, `nvaccel_iop_flip=1`).
-- **patches/hybrid_plugin_wip.patch** is rebased onto `WTLIntelGfx` `v0.5` (`803a0ff`) and test-built (`NVMTLDriver` + `XeMTLDriver`); live hot-unplug back to `D3cold`, OBS recording drop checks, and 3-display Sidecar + blur window drag on `v0.5` remain unverified.
-- Cold-boot headless `legion-dgpu on` at `boot_age=66s` hit one `mp_rv_action (19/20)` panic inside `LegionCpuPower` (`0.4.2`); manual `D0/D3cold` cycles after boot completed cleanly.
+- Hot-plugging the external display back while RTX 5070 is already sleeping in `D3cold` on the `0.3.1` stack has not yet been re-tested end to end.
+- **patches/nvencvt_pci_class_rtd3.patch** is verified against `mickys/nvenc` (`2aabcab`) (`OBS` registers `org.nvenc.videoencoder.{avc,hevc}` cleanly on wake from `D3cold`), though live recording output and window-minimize stair-stepping/hide behavior remain unconfirmed on the final build.
 - No DP/HDMI audio on RTX 5070 (`10de:22eb`), no system S3/S0ix sleep/wake (`pmset sleep 0`), and external 10-bit/HDR/VRR remain disabled.
 
 ## Credits and license
 
 - `watchthelight` ([watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)): original `LegionHybrid` ACPI/PCI base (`BSD-2-Clause`).
-- `KSLengYu`: **LegionHybrid 0.3.0** hardware safety guards, RTD3 bridge, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
+- `mickys` (`mickys/nvenc`): upstream encoder/decoder patched by **patches/nvencvt_pci_class_rtd3.patch** (`MIT`).
+- `KSLengYu`: **LegionHybrid 0.3.1** guards/RTD3 hooks, **xegfx-displayd**, boot/shutdown daemons, and **legion-dgpu**.
 
-Repository files follow **BSD-2-Clause** ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/hybrid_plugin_wip.patch** to `WTLIntelGfx/plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.
+Repository files follow `BSD-2-Clause` ([LICENSE](LICENSE) and [NOTICE](NOTICE)). Applying **patches/hybrid_plugin_wip.patch** to `WTLIntelGfx/plugin/` produces plugin code governed by `PolyForm-Noncommercial-1.0.0`.
