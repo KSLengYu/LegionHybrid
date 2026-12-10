@@ -8,7 +8,7 @@
 
 ## 仓库结构
 
-- `kext/`（`com.kslengyu.LegionHybrid`，**0.3.1**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举，以及 `NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` 哑客户端过滤，用于 `nvrtd3=1`。
+- `kext/`（`com.kslengyu.LegionHybrid`，**0.3.2**）：`EC REJF(2)` / `RP01` `LDIS` 预检、`PON_`/`L23D` 上电及 2.0 秒 `DLLA` 回滚、PCI 重枚举，以及 `NVRM g_ops.rtd3Heads` + `NVAccel::getClientIterator()` 哑客户端过滤 + `nv_xnu_pm_enter` 门控唤醒，用于 `nvrtd3=1`。
 - `daemon/`（`com.kslengyu.legionhybrid.*`）：**xegfx-displayd.m**、**legion-dgpu**、**xegfx-desktop-on**、**autostart-boot.sh**、**shutdown-quiesce.sh**、LaunchDaemon plist，以及 **install.sh** / **uninstall.sh**。
 - `patches/`：**hybrid_plugin_wip.patch**（`WTLIntelGfx` `plugin/` 双显与 RTD3 协同补丁）与 **nvencvt_pci_class_rtd3.patch**（`mickys/nvenc` 的 PCI `class-code` 过滤与 `rm_open()` 唤醒补丁）。
 
@@ -36,14 +36,14 @@ sudo bash daemon/install.sh
 
 - 冷启动独显热插拔（`legion-dgpu on`）：`DLLA=1 at poll #1`，poll #4 枚举出 `10de:2d58`，外接 `2560x1440 @ 200 Hz` 与内建 `1920x1200 @ 165 Hz` HiDPI 同时点亮。
 - 无外屏冷启动护栏：**autostart-boot.sh** 等待 `boot_age >= 85` 秒，且上电期间临时清零 `debug.legioncpu.{hwp,hwpcheck}`，绕开 `66` 秒 `LegionCpuPower` `mp_rv_action (19/20)` 竞态，开机 `171.8` 秒自动进入 `D3cold`。
-- 拔外屏退 `0 W`（`D3cold`）与按需唤醒：**LegionHybrid 0.3.1** 下拔掉外屏在 `281.4` 秒自动退回 `D3cold`，期间不重启 `WindowServer`；拉起 Metal 或 `OBS` 在 `530–533 ms` 唤醒，退出闲置约 `60` 秒回落 `D3cold`（实测 `off=5`、`on=4`、`rollbacks=0`）。
+- 拔外屏退 `0 W`（`D3cold`）与热拔插/按需唤醒：**LegionHybrid 0.3.2** 下拔掉外屏不重启 `WindowServer` 自动退回 `D3cold`；Metal 或 `OBS` 在 `530–533 ms` 唤醒，且 `D3cold` 下插回外接 DP 可恢复 `2560x1440 @ 200.0 Hz`（`nvaccel_iop_flip=1`、`iop_ok=52`）。
+- `D3cold` PM-gate 防死锁：**LegionHybrid 0.3.2** 追踪 `gNvPmClosed` / `gNvPmWaited`，当 `WindowServer` 或 `IOSurface` 缓存回收在 `D3cold` 期间进入 `nv_xnu_pm_enter()` 时在 `2.88` 秒内自动唤醒放行（硬件唤醒 `532 ms`），避免触发 `120` 秒 `watchdogd` 超时崩溃。
 - `D3cold` 关机前唤醒：**shutdown-quiesce.sh** 在 `SIGTERM` 检测到 `rtd3=3` 时先执行 `xegfx-displayd --wake-d0`，消除 `186` 秒 `watchdogd` 关机卡死（`D3cold` 下 `shutdown -r now` 约 `37` 秒完成重启）。
 - 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
 - **xegfx-displayd** 的闲置 `301` 秒 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证。
 
 ## 已知局限与待验证项
 
-- 当前在 `D3cold` 状态下直接插回外接显示器唤醒的半程热拔插尚未在 `0.3.1` 栈上重新端到端复测。
 - **patches/nvencvt_pci_class_rtd3.patch** 已在 `mickys/nvenc`（`2aabcab`）实测通过 `D3cold` 冷启动 `OBS` 注册 `org.nvenc.videoencoder.{avc,hevc}`，但实际点击录制出片与窗口最小化阶梯/隐藏问题未在最终版本复测。
 - RTX 5070 DP/HDMI 音频（`10de:22eb`）未接通；整机 S3/S0ix 睡眠关闭（`pmset sleep 0`）；外接屏 10-bit/HDR/VRR 保持关闭。
 
@@ -51,6 +51,6 @@ sudo bash daemon/install.sh
 
 - `watchthelight`（[watchthelight-labs/WTLHybridGfx](https://github.com/watchthelight-labs/WTLHybridGfx)）：原 `LegionHybrid` ACPI/PCI 基础实现（`BSD-2-Clause`）。
 - `mickys`（`mickys/nvenc`）：**patches/nvencvt_pci_class_rtd3.patch** 所修编码/解码器上游仓库（`MIT`）。
-- `KSLengYu`：**LegionHybrid 0.3.1** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
+- `KSLengYu`：**LegionHybrid 0.3.2** 安全护栏与 RTD3 Hook、**xegfx-displayd**、开关机守护及 **legion-dgpu**。
 
 本仓库代码按 `BSD-2-Clause` 授权（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。将 **patches/hybrid_plugin_wip.patch** 合入 `WTLIntelGfx/plugin/` 后的插件源码与产物仍受 `PolyForm-Noncommercial-1.0.0` 约束。

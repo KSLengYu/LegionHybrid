@@ -24,4 +24,5 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=11.0 -fapple-kext -nostdlib -Xli
   "$OUT/obj/legionhybrid.o" -o "$B/MacOS/LegionHybrid"
 cp "$R/Info.plist" "$B/Info.plist"
 codesign -s - -f "$OUT/LegionHybrid.kext" >/dev/null 2>&1 || true
-echo "LegionHybrid 0.3.0 $(stat -f %z "$B/MacOS/LegionHybrid") B -> $OUT/LegionHybrid.kext"
+VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$R/Info.plist" 2>/dev/null || echo 0.3.2)
+echo "LegionHybrid $VER $(stat -f %z "$B/MacOS/LegionHybrid") B -> $OUT/LegionHybrid.kext"

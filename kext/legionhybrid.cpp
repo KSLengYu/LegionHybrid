@@ -37,7 +37,7 @@ static void lhRegister(); static void lhUnregister();
 static void lhTryInstallRtd3Hook();
 static void lhUninstallRtd3Hook();
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.3.1", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.kslengyu.LegionHybrid, "0.3.2", _start, _stop) }
 
 static char gLog[16384]; static size_t gLogLen;
 static IOLock *gLock; static IOLock *gRtd3Lock; static IOLock *gLogLock;
@@ -272,6 +272,9 @@ using NvrmRtd3HeadsFn = uint32_t (*)(void *ctx);
 static uintptr_t *gNvrmRtd3HeadsSlot = nullptr;
 static NvrmRtd3HeadsFn gOrigNvrmRtd3Heads = nullptr;
 static int gNvrmHeadsHooked = 0;
+static const volatile uint8_t *gNvPmClosedPtr = nullptr;
+static const volatile int64_t *gNvPmWaitedPtr = nullptr;
+static int64_t gLastNvPmWaited = 0;
 static IONotifier *gAcpiNotifiers[4] = {};
 static bool gNotifiersInstalled = false;
 static IONotifier *gNvFbPublishNotifier = nullptr;
@@ -1125,9 +1128,22 @@ static OSIterator *lhHookedNvaGetClients(const IOService *self)
 
 static uint32_t lhHookedNvrmRtd3Heads(void *ctx)
 {
-    if (gArmed && gRtd3Enable && !nvFbHasActiveDisplay()) {
-        // Ignore empty NVRMNVDAFramebuffer shell left in IORegistry after external monitor unplug.
-        return 0;
+    if (gArmed && gRtd3Enable) {
+        // If WindowServer or another thread blocks inside nv_xnu_pm_enter() while NVRM is in D3cold
+        // (e.g. evicting an IOSurface backed by parked NVVidMemory), nv_rtd3_poll() wouldn't wake on
+        // filtered NVAccel clients alone. Wake the GPU once so gpuResume() clears gNvPmClosed.
+        if (gRtd3State == 3 && gNvPmClosedPtr && gNvPmWaitedPtr && *gNvPmClosedPtr) {
+            int64_t w = *gNvPmWaitedPtr;
+            if (w != gLastNvPmWaited) {
+                gLastNvPmWaited = w;
+                lhLog("RTD3 PM-gate wake: nv_xnu_pm_enter waited=%lld while in D3cold", (long long)w);
+                return 1;
+            }
+        }
+        if (!nvFbHasActiveDisplay()) {
+            // Ignore empty NVRMNVDAFramebuffer shell left in IORegistry after external monitor unplug.
+            return 0;
+        }
     }
     return gOrigNvrmRtd3Heads ? gOrigNvrmRtd3Heads(ctx) : 0;
 }
@@ -1161,8 +1177,8 @@ static void lhTryHookNvrmRtd3Heads()
     int32_t dispHeads = 0, dispArmCall = 0;
     memcpy(&dispHeads, ab + 0x0f, sizeof(dispHeads));
     memcpy(&dispArmCall, ab + 0x53, sizeof(dispArmCall));
-    const uintptr_t origHeads = (arm0 + 0x13u) + (intptr_t)dispHeads;
-    const uintptr_t nvRtd3Arm = (arm0 + 0x57u) + (intptr_t)dispArmCall;
+    const uintptr_t origHeads = (uintptr_t)((intptr_t)(arm0 + 0x13u) + dispHeads);
+    const uintptr_t nvRtd3Arm = (uintptr_t)((intptr_t)(arm0 + 0x57u) + dispArmCall);
 
     const uint8_t *nb = (const uint8_t *)nvRtd3Arm;
     static const uint8_t kNvArmSlotSig[10] = {
@@ -1174,7 +1190,7 @@ static void lhTryHookNvrmRtd3Heads()
     }
     int32_t dispSlot = 0;
     memcpy(&dispSlot, nb + 0x129, sizeof(dispSlot));
-    uintptr_t *slot = (uintptr_t *)((nvRtd3Arm + 0x12du) + (intptr_t)dispSlot);
+    uintptr_t *slot = (uintptr_t *)((intptr_t)(nvRtd3Arm + 0x12du) + dispSlot);
     if (*slot != origHeads) {
         lhLog("RTD3 NVRM g_ops+8 not armed yet or unexpected (*slot=0x%lx vs 0x%lx)",
               (unsigned long)*slot, (unsigned long)origHeads);
@@ -1186,6 +1202,27 @@ static void lhTryHookNvrmRtd3Heads()
     gNvrmHeadsHooked = 1;
     lhLog("RTD3 NVRM g_ops.rtd3Heads hooked (slot=%p orig=0x%lx)", (void *)slot, (unsigned long)origHeads);
     IOLog("LegionHybrid: RTD3 NVRM rtd3Heads filter armed\n");
+
+    const uintptr_t pm0  = vt[0]  - (0x000010c0u - 0x00000730u);
+    const uintptr_t pm1  = vt[1]  - (0x00010b50u - 0x00000730u);
+    const uintptr_t pm17 = vt[17] - (0x000019a0u - 0x00000730u);
+    const uint8_t *pb = (pm0 == pm1 && pm0 == pm17) ? (const uint8_t *)pm0 : nullptr;
+    if (pb &&
+        pb[0] == 0x55 && pb[1] == 0x48 && pb[2] == 0x89 && pb[3] == 0xe5 &&
+        pb[4] == 0x41 && pb[5] == 0x56 && pb[6] == 0x53 &&
+        pb[0x2b] == 0xf6 && pb[0x2c] == 0x05 && pb[0x31] == 0x01 &&
+        pb[0x34] == 0x48 && pb[0x35] == 0x8d && pb[0x36] == 0x35) {
+        int32_t dispClosed = 0, dispWaited = 0;
+        memcpy(&dispClosed, pb + 0x2d, sizeof(dispClosed));
+        memcpy(&dispWaited, pb + 0x37, sizeof(dispWaited));
+        gNvPmClosedPtr = (const volatile uint8_t *)((intptr_t)(pm0 + 0x32u) + dispClosed);
+        gNvPmWaitedPtr = (const volatile int64_t *)((intptr_t)(pm0 + 0x3bu) + dispWaited);
+        gLastNvPmWaited = *gNvPmWaitedPtr;
+        lhLog("RTD3 NVRM PM-gate tracked (closed=%p waited=%p init=%lld)",
+              (const void *)gNvPmClosedPtr, (const void *)gNvPmWaitedPtr, (long long)gLastNvPmWaited);
+    } else {
+        lhLog("RTD3 NVRM PM-gate signature mismatch");
+    }
 }
 
 static void lhTryHookNvAccel()
@@ -1292,6 +1329,8 @@ static void lhUninstallRtd3Hook()
         }
         gNvrmRtd3HeadsSlot = nullptr;
         gOrigNvrmRtd3Heads = nullptr;
+        gNvPmClosedPtr = nullptr;
+        gNvPmWaitedPtr = nullptr;
         gNvrmHeadsHooked = 0;
     }
     if (gNvaHooked && gHookedNva && gOrigNvaVt) {
@@ -1741,7 +1780,7 @@ extern "C" kern_return_t _start(kmod_info_t *, void *)
         gWatchLeft = 600;
         thread_call_enter(gWatch);
     }
-    lhLog("LegionHybrid 0.3.1 loaded, %s (nvrtd3=%d)", gArmed ? "ARMED" : "read-only", gRtd3BootArg);
+    lhLog("LegionHybrid 0.3.2 loaded, %s (nvrtd3=%d)", gArmed ? "ARMED" : "read-only", gRtd3BootArg);
     return KERN_SUCCESS;
 }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)
