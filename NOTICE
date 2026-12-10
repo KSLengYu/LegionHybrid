@@ -7,7 +7,7 @@ This repository is licensed under the BSD 2-Clause License (see LICENSE).
 Attribution & Scope Notes
 -------------------------
 1. kext/ (com.kslengyu.LegionHybrid):
-   Originally derived from watchthelight's LegionHybrid work
+   Originally derived from watchthelight's WTLHybridGfx work
    (watchthelight-labs/WTLHybridGfx, BSD 2-Clause), extended by KSLengYu
    to 0.3.2 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
    rollback protection, an IOACPIPlatformDevice RTD3 (nvrtd3=1) bridge,
