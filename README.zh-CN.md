@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-面向 Lenovo Legion 5 Pro 2025（`15IAX10`，Arrow Lake-HX 核显 `8086:7D67` + RTX 5070 Laptop `10de:2D58`）的 macOS 26.7.3（`25G342`）BIOS Hybrid 双显热插拔、启停编排与显示守护仓库。
+面向 Lenovo Legion Pro 5（`16IAX10`，Arrow Lake-HX 核显 `8086:7D67` + RTX 5070 Laptop `10de:2D58`）的 macOS 26.7.3（`25G342`）BIOS Hybrid 双显 `RTD3`（`0 W`）、启停编排与显示守护仓库。
 
 仓库仅包含源码与构建脚本，不附带预编译 `.kext` 或 Mach-O 二进制文件。
 

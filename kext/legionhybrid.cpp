@@ -1,5 +1,5 @@
 // LegionHybrid 0.3.0: ACPI, PCI, and hardware-safe Runtime D3cold (RTD3 0W) primitives for hybrid graphics on the
-// Lenovo Legion 5 Pro 15IAX10 (Arrow Lake iGPU + RTX 5070 Laptop): NVIDIA's _DSM interfaces (NVOP, JT/GC6, GPS,
+// Lenovo Legion Pro 5 16IAX10 (Arrow Lake iGPU + RTX 5070 Laptop): NVIDIA's _DSM interfaces (NVOP, JT/GC6, GPS,
 // NBCI, NVPCF, PEX), the MXDS display mux, the EC flags, PCI config reads, root-port rescan, and an instance-scoped
 // IOACPIPlatformDevice RTD3 bridge for NVRM's nvrtd3=1 engine (with EC REJF(2) guard, LDIS pre-clear, 2.0s DLLA
 // hardware rollback protection, and post-link config-space readiness polling).
