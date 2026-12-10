@@ -39,9 +39,9 @@ sudo bash daemon/install.sh
 
 ## 已知问题与待验证项
 
-- **LegionHybrid 0.3.0** 的 `RTD3` 动态 0W（`D0 <-> D3cold`）在实机外屏常连下处于 `hooked=1` / `D0 (off=0, on=0)`，尚未完成拔外屏进 `D3cold` 后重插或开独显 App 唤醒的闭环压测。
-- **patches/hybrid_plugin_wip.patch** 基于 `WTLIntelGfx` `v0.4` 生成，尚未在 `v0.5` 基线上重新合入与编译测试。
-- 进桌面后的外屏热拔插、OBS 录制掉帧确认以及随航 + 双屏在 `v0.5` 上的重载拖动帧率尚待复测。
+- **LegionHybrid 0.3.0** 的 `RTD3` 动态 0W（`D0 <-> D3cold`）已在无外屏启动后跑通 3 轮断电/唤醒闭环（`off=3`、`on=3`、`rollbacks=0`，唤醒 `531-539 ms`），包含 `D3cold` 下直接拉起 Metal 负载（`bench_mtl` `ws_quads 60.00 ms`）与插回外接 DP 热唤醒（恢复 `200.0 Hz`、`nvaccel_iop_flip=1`）。
+- **patches/hybrid_plugin_wip.patch** 已对齐 `WTLIntelGfx` `v0.5`（`803a0ff`）并完成 `NVMTLDriver` / `XeMTLDriver` 编译校验；已插外屏拔掉后重进 `D3cold`、OBS 录制掉帧确认以及随航 + 双屏在 `v0.5` 上的重载拖动尚待验证。
+- 无外屏冷启动 `boot_age=66s` 自动上电阶段发生过 1 次 `LegionCpuPower`（`0.4.2`）`mp_rv_action (19/20)` Panic；开机稳态后手动上电及 3 轮 `D3cold/D0` 循环无异常。
 - RTX 5070 DP/HDMI 音频（`10de:22eb`）未接通；整机 S3/S0ix 睡眠关闭（`pmset sleep 0`）；外接屏 10-bit/HDR/VRR 保持关闭。
 
 ## 署名与许可证

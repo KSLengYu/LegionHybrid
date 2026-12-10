@@ -39,9 +39,9 @@ sudo bash daemon/install.sh
 
 ## Known issues and unverified work
 
-- `RTD3` dynamic 0W (`D0 <-> D3cold`) cycling in **LegionHybrid 0.3.0** is loaded (`hooked=1`) while docked at `D0 (off=0, on=0)`, and has not completed unplug -> `D3cold` -> dGPU app / replug wake testing.
-- **patches/hybrid_plugin_wip.patch** was diffed against `WTLIntelGfx` `v0.4` and has not been re-applied and test-built on `v0.5` yet.
-- Mid-session external monitor hotplug/unplug, OBS recording drop checks, and 3-display Sidecar + blur window drag on `v0.5` remain unverified.
+- `RTD3` dynamic 0W (`D0 <-> D3cold`) cycling in **LegionHybrid 0.3.0** passed 3 consecutive headless off/on cycles (`off=3`, `on=3`, `rollbacks=0`, wake `531-539 ms`) including Metal offload (`bench_mtl` `ws_quads 60.00 ms`) and external DP hotplug from `D3cold` (`200.0 Hz`, `nvaccel_iop_flip=1`).
+- **patches/hybrid_plugin_wip.patch** is rebased onto `WTLIntelGfx` `v0.5` (`803a0ff`) and test-built (`NVMTLDriver` + `XeMTLDriver`); live hot-unplug back to `D3cold`, OBS recording drop checks, and 3-display Sidecar + blur window drag on `v0.5` remain unverified.
+- Cold-boot headless `legion-dgpu on` at `boot_age=66s` hit one `mp_rv_action (19/20)` panic inside `LegionCpuPower` (`0.4.2`); manual `D0/D3cold` cycles after boot completed cleanly.
 - No DP/HDMI audio on RTX 5070 (`10de:22eb`), no system S3/S0ix sleep/wake (`pmset sleep 0`), and external 10-bit/HDR/VRR remain disabled.
 
 ## Credits and license

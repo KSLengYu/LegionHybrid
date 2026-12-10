@@ -11,8 +11,8 @@ Attribution & Scope Notes
    (watchthelight-labs/WTLHybridGfx, BSD 2-Clause), extended by KSLengYu
    to 0.3.0 with EC REJF(2) checks, RP01 LDIS pre-clear, 2.0s DLLA
    rollback protection, and an experimental IOACPIPlatformDevice RTD3
-   (nvrtd3=1) bridge (WIP: dynamic D3cold cycling without an external
-   display remains unverified on hardware).
+   (nvrtd3=1) bridge (headless D0 <-> D3cold verified; hot-unplug back to
+   D3cold remains WIP).
 
 2. daemon/:
    Dual-display daemon, clamshell/0-nit OLED idle blanking, boot

@@ -1,21 +1,8 @@
 diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
-index 664342c..3938c31 100644
+index a430174..3938c31 100644
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
-@@ -371,10 +371,12 @@ static bool nvmtl_loadable_root_only(const char *path)
-     if (!d || lstat(d, &ds) != 0 || !S_ISDIR(ds.st_mode)) return false;
-     return ds.st_uid == 0 && !(ds.st_mode & (S_IWGRP | S_IWOTH));
- }
-+static bool g_xemtl_sidecar_loaded = false;
- static void nvmtl_nvencvt_register(void)
- {
-     static dispatch_once_t once;
-     dispatch_once(&once, ^{
-+        if (g_xemtl_sidecar_loaded) return;
-         const char *me = getprogname();
-         const char *sel = getenv("NVMTL_NVENCVT");
-         if (!sel || !*sel || !strcmp(sel, "0")) return;
-@@ -588,20 +590,62 @@ static bool nvmtl_is_system_apple_binary(const char *me)
+@@ -590,20 +590,62 @@ static bool nvmtl_is_system_apple_binary(const char *me)
      const char *p = realpath(exe, real) ? real : exe;
      return !strncmp(p, "/System/", 8) || !strncmp(p, "/usr/libexec/", 13) || !strncmp(p, "/usr/sbin/", 10);
  }
@@ -87,7 +74,7 @@ index 664342c..3938c31 100644
  }
  static bool nvmtl_has_nvaccel(void)
  {
-@@ -611,14 +655,6 @@ static bool nvmtl_has_nvaccel(void)
+@@ -613,14 +655,6 @@ static bool nvmtl_has_nvaccel(void)
  }
  static bool nvmtl_hybrid_state(bool *out_nv_headless)
  {
@@ -102,7 +89,7 @@ index 664342c..3938c31 100644
      io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
      io_service_t xfb = nmx ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGfxIntelFramebuffer")) : IO_OBJECT_NULL;
      io_service_t nva = xfb ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel")) : IO_OBJECT_NULL;
-@@ -626,7 +662,7 @@ static bool nvmtl_hybrid_state(bool *out_nv_headless)
+@@ -628,7 +662,7 @@ static bool nvmtl_hybrid_state(bool *out_nv_headless)
      if (nva) IOObjectRelease(nva);
      if (xfb) IOObjectRelease(xfb);
      if (nmx) IOObjectRelease(nmx);
@@ -111,7 +98,7 @@ index 664342c..3938c31 100644
      return dual;
  }
  static bool nvmtl_gpu_env_allows(uint16_t vendor)
-@@ -651,15 +687,45 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
+@@ -653,11 +687,16 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
      // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
      // (!nv_headless), expose both GPUs to all user/third-party apps (plus dGPU-listed or OpenGL binaries)
      // while keeping built-in /System & /usr/libexec daemons offloaded onto Intel iGPU.
@@ -132,36 +119,7 @@ index 664342c..3938c31 100644
      if (wants_dgpu)
          return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
      return vendor == 0x8086;
- }
-+#ifdef XEMTL_BUNDLE
-+__attribute__((constructor)) static void xemtl_sidecar_shim_autoload(void)
-+{
-+    const char *dis = getenv("SIDECARFIX_DISABLE");
-+    if (dis && !strcmp(dis, "1")) return;
-+    const char *me = getprogname();
-+    if (!me) return;
-+    if (strcmp(me, "avconferenced") != 0 &&
-+        strcmp(me, "SidecarDisplayAgent") != 0 &&
-+        strncmp(me, "vcp", 3) != 0)
-+        return;
-+    const char *force = getenv("SIDECARFIX_FORCE_XE");
-+    if (!(force && !strcmp(force, "1")) && !nvmtl_gpu_env_allows(0x8086))
-+        return;
-+    Dl_info di;
-+    if (!dladdr((const void *)xemtl_sidecar_shim_autoload, &di) || !di.dli_fname) return;
-+    char dir[1024], path[1200];
-+    strlcpy(dir, di.dli_fname, sizeof dir);
-+    snprintf(path, sizeof path, "%s/libxevencvt.dylib", dirname(dir));
-+    if (!nvmtl_loadable_root_only(path)) return;
-+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-+    if (h) g_xemtl_sidecar_loaded = true;
-+    else syslog(LOG_ERR, "XeMTLDriver: dlopen %s failed in %s: %s", path, me, dlerror());
-+}
-+#endif
- static bool nvmtl_process_is_allowed(uint16_t vendor)
- {
-     const char *me = getprogname();
-@@ -690,9 +756,14 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
+@@ -717,9 +756,14 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
                  nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off");
                  return false;
              }
@@ -179,7 +137,7 @@ index 664342c..3938c31 100644
                  return false;
              }
          } else {
-@@ -724,12 +795,76 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
+@@ -751,12 +795,76 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
      return ok;
  }
  
@@ -256,7 +214,7 @@ index 664342c..3938c31 100644
  }
  static void nvmtl_fill_pool_args(uint8_t *a, int second)
  {
-@@ -759,12 +894,50 @@ static void nvmtl_install_hw_resource_pools(id dev)
+@@ -786,6 +894,30 @@ static void nvmtl_install_hw_resource_pools(id dev)
      set(dev, NSSelectorFromString(@"setHwResourcePool:count:"), pools, 3);
      nvlog("  hw resource pools: installed 3 (slot 2 + count)");
  }
@@ -284,162 +242,26 @@ index 664342c..3938c31 100644
 +    IOObjectRelease(nvr);
 +    return conn;
 +}
-++ (instancetype)allocWithZone:(struct _NSZone *)zone {
-+#ifdef XEMTL_BUNDLE
-+    const uint16_t bundle_vendor = 0x8086;
-+#else
-+    const uint16_t bundle_vendor = nvmtl_has_nvaccel() ? 0x10de : 0;
-+#endif
-+    if (bundle_vendor) {
-+        if (!nvmtl_gpu_env_allows(bundle_vendor) || !nvmtl_process_is_allowed(bundle_vendor)) {
-+            nvlog("+[%sDevice allocWithZone:] rejected vendor %04x in %s before allocation",
-+                  NVMTL_CLASS_PREFIX, bundle_vendor, getprogname());
-+            return nil;
-+        }
-+    }
-+    return [super allocWithZone:zone];
-+}
- - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
-     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
-     self = [super initWithAcceleratorPort:port];
-     if (!self) { nvlog("  super initWithAcceleratorPort: returned nil"); return nil; }
--    {   /* probe & filter BEFORE committing g_vendor, so a rejected accelerator (e.g. headless NVAccel in WindowServer
--           or filtered by NVMTL_GPU) does not poison process-global g_vendor before the active GPU is probed */
-+    {
-         uint16_t mine = nvmtl_vk_probe_accelerator(port);
-         if (mine && !nvmtl_gpu_env_allows(mine)) { nvlog("  NVMTL_GPU=%s skipped vendor %04x", getenv("NVMTL_GPU"), mine); return nil; }
-         if (!nvmtl_process_is_allowed(mine ? mine : nvmtl_vk_vendor())) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
-@@ -776,8 +949,12 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
+ + (instancetype)allocWithZone:(struct _NSZone *)zone {
+ #ifdef XEMTL_BUNDLE
+     const uint16_t bundle_vendor = 0x8086;
+@@ -817,7 +949,10 @@ - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
      gNVMTLMainDevice = self;
      nvmtl_install_hw_resource_pools(self);
      [self nvmtlProbeGPUPass];
 -    if (nvmtl_vk_init()) {
--        nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
 +    io_connect_t rtd3WakeConn = (nvmtl_vk_vendor() == 0x10de) ? nvmtl_hold_dgpu_awake_for_init() : IO_OBJECT_NULL;
 +    int vkErr = nvmtl_vk_init();
 +    if (rtd3WakeConn != IO_OBJECT_NULL) IOServiceClose(rtd3WakeConn);
 +    if (vkErr) {
-+        if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
-+        nvlog("  NVK init FAILED in this process - refusing to be the Metal device for %s", getprogname());
+         if (gNVMTLMainDevice == self) gNVMTLMainDevice = nil;
+         nvlog("  NVK init FAILED in this process - refusing to be the Metal device for %s", getprogname());
          return nil;
-     }
-     nvmtl_gl_caps_enable();
 diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
-index 97b8b29..455abf9 100644
+index 8e03e96..455abf9 100644
 --- a/plugin/nvmtl_vk.c
 +++ b/plugin/nvmtl_vk.c
-@@ -714,38 +714,40 @@ static int nvmtl_vk_initialize(void)
-             }
-         }
-     }
--    g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
--    if (g_lib) {
--        pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
--        if (!pvkGetInstanceProcAddr)
--            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
--        if (pvkGetInstanceProcAddr) {
--            char vid[1200];
--            nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
--            { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
--              if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
--            if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
--              if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
--            pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
--            pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
--            pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
--            pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
--            pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
--        }
--        else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
--    } else {
--        nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
--    }
-     if (!pvkGetInstanceProcAddr) {
--        if (!getenv("VK_ICD_FILENAMES")) setenv("VK_ICD_FILENAMES", NVMTL_ICD, 1);
--        g_lib = dlopen(NVMTL_LOADER, RTLD_NOW | RTLD_LOCAL);
--        if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
--        pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
--        if (!pvkGetInstanceProcAddr) { nvlog("vk: no vkGetInstanceProcAddr"); return -1; }
--        nvlog("vk: fell back to the loader at %s", NVMTL_LOADER);
-+        g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
-+        if (g_lib) {
-+            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
-+            if (!pvkGetInstanceProcAddr)
-+                pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vk_icdGetInstanceProcAddr");
-+            if (pvkGetInstanceProcAddr) {
-+                char vid[1200];
-+                nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
-+                { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
-+                  if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
-+                if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
-+                  if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
-+                pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
-+                pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
-+                pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
-+                pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
-+                pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
-+            }
-+            else { nvlog("vk: %s has no vkGetInstanceProcAddr", NVMTL_ICD_LIB); dlclose(g_lib); g_lib = NULL; }
-+        } else {
-+            nvlog("vk: dlopen(%s): %s", NVMTL_ICD_LIB, dlerror());
-+        }
-+        if (!pvkGetInstanceProcAddr) {
-+            if (!getenv("VK_ICD_FILENAMES")) setenv("VK_ICD_FILENAMES", NVMTL_ICD, 1);
-+            g_lib = dlopen(NVMTL_LOADER, RTLD_NOW | RTLD_LOCAL);
-+            if (!g_lib) { nvlog("vk: dlopen(%s): %s", NVMTL_LOADER, dlerror()); return -1; }
-+            pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
-+            if (!pvkGetInstanceProcAddr) { nvlog("vk: no vkGetInstanceProcAddr"); return -1; }
-+            nvlog("vk: fell back to the loader at %s", NVMTL_LOADER);
-+        }
-+        pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
-+        if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
-     }
--    pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
--    if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
- 
-     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "NVMTLDriver", 1, "NVMTL", 1, VK_API_VERSION_1_3 };
-     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
-@@ -757,8 +759,19 @@ static int nvmtl_vk_initialize(void)
-     if (er != VK_SUCCESS || !n) {
-         nvlog("vk: zero physical devices through this ICD — vkEnumeratePhysicalDevices -> VkResult %d, count %u, in %s (uid %u euid %u): %s",
-               (int)er, n, getprogname(), (unsigned)getuid(), (unsigned)geteuid(),
--              er != VK_SUCCESS ? "the ENUMERATION failed, so NVK could not reach the device (not an absent GPU)"
-+              er != VK_SUCCESS ? "the ENUMERATION FAILED, so NVK could not reach the device (not an absent GPU)"
-                                : "the enumeration SUCCEEDED and found no device through this ICD");
-+        if (g_vkmsg != VK_NULL_HANDLE) {
-+            PFN_vkDestroyDebugUtilsMessengerEXT dmsg = (PFN_vkDestroyDebugUtilsMessengerEXT)pvkGetInstanceProcAddr(g_inst, "vkDestroyDebugUtilsMessengerEXT");
-+            if (dmsg) dmsg(g_inst, g_vkmsg, NULL);
-+            g_vkmsg = VK_NULL_HANDLE;
-+        }
-+        if (g_inst != VK_NULL_HANDLE) {
-+            PFN_vkDestroyInstance dinst = (PFN_vkDestroyInstance)pvkGetInstanceProcAddr(g_inst, "vkDestroyInstance");
-+            if (dinst) dinst(g_inst, NULL);
-+            g_inst = VK_NULL_HANDLE;
-+        }
-+        g_state = 0;
-         return -1; }
-     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
-     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
-@@ -1100,11 +1113,14 @@ static int nvmtl_vk_initialize(void)
-           VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), g_qfam);
-     return 0;
- }
--static pthread_once_t g_vk_once = PTHREAD_ONCE_INIT;
--static void nvmtl_vk_initialize_once(void) { (void)nvmtl_vk_initialize(); }
-+static pthread_mutex_t g_vk_init_lock = PTHREAD_MUTEX_INITIALIZER;
- int nvmtl_vk_init(void) {
--    pthread_once(&g_vk_once, nvmtl_vk_initialize_once);
--    return g_state == 1 ? 0 : -1;
-+    if (g_state == 1) return 0;
-+    pthread_mutex_lock(&g_vk_init_lock);
-+    if (g_state == 0) (void)nvmtl_vk_initialize();
-+    int up = (g_state == 1);
-+    pthread_mutex_unlock(&g_vk_init_lock);
-+    return up ? 0 : -1;
- }
- const char *nvmtl_vk_device_name(void) { return g_state == 1 ? g_name : "(vulkan down)"; }
- void nvmtl_vk_limits(uint32_t *layers, uint32_t *shared_bytes, uint32_t wg[3], uint32_t *wg_inv, uint32_t *sm) {
-@@ -2025,15 +2041,23 @@ static int nvmtl_gpu_headless(void)
+@@ -2041,15 +2041,23 @@ static int nvmtl_gpu_headless(void)
      static int h = -1;
      /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so IOSurfaces copy to sysmem */
      if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
@@ -469,14 +291,3 @@ index 97b8b29..455abf9 100644
      }
      return h;
  }
-@@ -2290,8 +2314,8 @@ static int nvmtl_dirty_only_on(void)
-         nvlog("vk: dirty-only bindings %s (NVMTL_NO_DIRTYONLY=%s)", on ? "ON - unchanged descriptors are copied, unchanged argument-buffer tables skipped" : "OFF", e ? e : "unset"); }
-     return on;
- }
--#define NVMTL_SCACHE_CAP   32u
--#define NVMTL_SCACHE_SLOTS 16u
-+#define NVMTL_SCACHE_CAP   64u
-+#define NVMTL_SCACHE_SLOTS 32u
- typedef struct {
-     uint64_t mask[4];
-     uint64_t tb[4];
