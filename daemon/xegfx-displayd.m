@@ -35,10 +35,7 @@ static const char *kLogPath        = "/Users/Shared/legion-diag/xegfx-displayd.l
 static const char *kIdleCfgPath    = "/Library/XeGfx/desktop/oled-idle-sec";
 static const char *kClamshellOff   = "/Library/XeGfx/desktop/clamshell-off";
 static const char *kRtd3OnPath     = "/Library/XeGfx/desktop/rtd3-on";
-static const char *kRtd3UnplugOff  = "/Library/XeGfx/desktop/rtd3-unplug-ws-off";
 static const char *kSidecarFlag    = "/tmp/xegfx-sidecar-on";
-static const char *kUnplugAtFlag   = "/tmp/xegfx-ext-unplugged-at";
-static const char *kRearmXeflip    = "/tmp/xegfx-rearm-xeflip";
 
 typedef struct {
     CGDirectDisplayID displayID;
@@ -815,7 +812,6 @@ static void check_hotplug_and_oled(void) {
         }
 
         if (extNow) {
-            unlink(kUnplugAtFlag);
             int iopFlip = sys_get_int("debug.nvaccel_iop_flip", -1);
             int accelfb = sys_get_int("debug.nvaccelfb", 0);
             int iop     = sys_get_int("debug.nvaccel_iop", 0);
@@ -840,65 +836,6 @@ static void check_hotplug_and_oled(void) {
             g_last_iop_ok = iok;
         } else {
             g_last_iop_ok = sys_get_i64("debug.nvaccel_iop_ok", 0);
-            if (access(kRearmXeflip, F_OK) == 0 && sys_get_int("debug.xegfx_iop_ok_h4", 0) > 0) {
-                unlink(kRearmXeflip);
-                if (sys_get_int("debug.nvaccel_xeflip", 0) == 0) {
-                    sys_set_int("debug.nvaccel_xeflip", 1);
-                    dlog("rtd3-unplug: re-armed debug.nvaccel_xeflip=1 after WindowServer recycle");
-                }
-            }
-            /* Check if an empty NVRMNVDAFramebuffer shell + WindowServer NVRMUserClient is blocking RTD3 after unplug */
-            if (access(kRtd3OnPath, F_OK) == 0 && access(kRtd3UnplugOff, F_OK) != 0 &&
-                sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
-                sys_get_int("debug.nvaccel_heads_published", 0) != 0) {
-                bool wsHoldsNvrm = false, appHoldsNvrm = false;
-                io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
-                if (nvr) {
-                    io_iterator_t cit = IO_OBJECT_NULL;
-                    if (IORegistryEntryGetChildIterator(nvr, kIOServicePlane, &cit) == KERN_SUCCESS) {
-                        for (io_service_t c; (c = IOIteratorNext(cit)); IOObjectRelease(c)) {
-                            CFTypeRef cr = IORegistryEntryCreateCFProperty(c, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
-                            if (cr && CFGetTypeID(cr) == CFStringGetTypeID()) {
-                                const char *s = [(__bridge NSString *)cr UTF8String];
-                                if (s) {
-                                    if (strstr(s, "WindowServer")) wsHoldsNvrm = true;
-                                    else if (!strstr(s, "Spotlight") && !strstr(s, "DynamicNotch") && !strstr(s, "xegfx-displayd")) {
-                                        appHoldsNvrm = true;
-                                    }
-                                }
-                            }
-                            if (cr) CFRelease(cr);
-                        }
-                        IOObjectRelease(cit);
-                    }
-                    IOObjectRelease(nvr);
-                }
-                if (wsHoldsNvrm && !appHoldsNvrm) {
-                    time_t nowSec = time(NULL), unplugSec = 0;
-                    FILE *uf = fopen(kUnplugAtFlag, "r");
-                    if (uf) { (void)fscanf(uf, "%ld", &unplugSec); fclose(uf); }
-                    if (unplugSec == 0) {
-                        uf = fopen(kUnplugAtFlag, "w");
-                        if (uf) { fprintf(uf, "%ld\n", (long)nowSec); fclose(uf); }
-                    } else if ((nowSec - unplugSec) >= 4) {
-                        unlink(kUnplugAtFlag);
-                        if (g_rtd3_wake_conn != IO_OBJECT_NULL) {
-                            IOServiceClose(g_rtd3_wake_conn);
-                            g_rtd3_wake_conn = IO_OBJECT_NULL;
-                        }
-                        sys_set_int("debug.nvaccel_iop_flip", 0);
-                        sys_set_int("debug.nvaccel_xeflip", 0);
-                        system("/usr/sbin/nvram xeintelfb-starts=%00 >/dev/null 2>&1");
-                        FILE *rf = fopen(kRearmXeflip, "w");
-                        if (rf) { fprintf(rf, "%ld\n", (long)nowSec); fclose(rf); }
-                        dlog("rtd3-unplug: external disconnected >=4s; recycling WindowServer + stale clients to clear NVRM handles");
-                        system("/usr/bin/killall -9 Spotlight DynamicNotch >/dev/null 2>&1; /bin/launchctl kickstart -k system/com.apple.WindowServer >/dev/null 2>&1");
-                        return;
-                    }
-                } else {
-                    unlink(kUnplugAtFlag);
-                }
-            }
         }
     }
 
