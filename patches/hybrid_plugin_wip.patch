@@ -1,28 +1,30 @@
 diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
-index a430174..3938c31 100644
+index a430174..16b20d8 100644
 --- a/plugin/NVMTLDevice.m
 +++ b/plugin/NVMTLDevice.m
-@@ -590,20 +590,62 @@ static bool nvmtl_is_system_apple_binary(const char *me)
+@@ -590,20 +590,67 @@ static bool nvmtl_is_system_apple_binary(const char *me)
      const char *p = realpath(exe, real) ? real : exe;
      return !strncmp(p, "/System/", 8) || !strncmp(p, "/usr/libexec/", 13) || !strncmp(p, "/usr/sbin/", 10);
  }
 -static bool nvmtl_fb_has_display(const char *fbClass)
-+static bool nvmtl_fb_query_displays(const char *fbClass, bool *out_any_fb, bool *out_any_active)
++static bool nvmtl_fb_query_displays(const char *fbClass, bool *out_any_fb, bool *out_any_conn, bool *out_any_active)
  {
 -    io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(fbClass));
 -    if (!fb) return false;
 +    if (out_any_fb) *out_any_fb = false;
++    if (out_any_conn) *out_any_conn = false;
 +    if (out_any_active) *out_any_active = false;
 +    io_iterator_t fbit = IO_OBJECT_NULL;
 +    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(fbClass), &fbit) != KERN_SUCCESS)
 +        return false;
-+    bool any_fb = false, any_active = false;
++    bool any_fb = false, any_conn = false, any_active = false;
 +    for (io_service_t fb; (fb = IOIteratorNext(fbit)); IOObjectRelease(fb)) {
 +        any_fb = true;
 +        io_iterator_t cit = IO_OBJECT_NULL;
 +        if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &cit) == KERN_SUCCESS) {
 +            for (io_object_t conn; (conn = IOIteratorNext(cit)); IOObjectRelease(conn)) {
 +                if (!IOObjectConformsTo(conn, "IODisplayConnect")) continue;
++                any_conn = true;
 +                io_iterator_t dit = IO_OBJECT_NULL;
 +                if (IORegistryEntryGetChildIterator((io_registry_entry_t)conn, kIOServicePlane, &dit) == KERN_SUCCESS) {
 +                    for (io_object_t disp; (disp = IOIteratorNext(dit)); IOObjectRelease(disp)) {
@@ -36,17 +38,20 @@ index a430174..3938c31 100644
 +    }
 +    IOObjectRelease(fbit);
 +    if (out_any_fb) *out_any_fb = any_fb;
++    if (out_any_conn) *out_any_conn = any_conn;
 +    if (out_any_active) *out_any_active = any_active;
 +    return any_active;
 +}
 +static bool nvmtl_nv_has_display(void)
 +{
-+    bool any_fb = false, any_active = false;
-+    nvmtl_fb_query_displays("NVRMNVDAFramebuffer", &any_fb, &any_active);
++    bool any_fb = false, any_conn = false, any_active = false;
++    nvmtl_fb_query_displays("NVRMNVDAFramebuffer", &any_fb, &any_conn, &any_active);
 +    if (any_active) return true;
 +    const char *me = getprogname();
-+    // Inside WindowServer, a newly hot-plugged NVRMNVDAFramebuffer may query weakDevice right before AppleDisplay finishes matching.
-+    if (any_fb) return (me && !strcmp(me, "WindowServer"));
++    // Inside WindowServer, a newly hot-plugged NVRMNVDAFramebuffer has IODisplayConnect right before IODisplay finishes matching.
++    if (any_conn) return (me && !strcmp(me, "WindowServer"));
++    // Empty NVRMNVDAFramebuffer shell left after unplug must NOT fall through to stale NVRMDisplay connected-displays.
++    if (any_fb) return false;
 +
      io_iterator_t it = IO_OBJECT_NULL;
 -    bool online = false;
@@ -74,7 +79,7 @@ index a430174..3938c31 100644
  }
  static bool nvmtl_has_nvaccel(void)
  {
-@@ -613,14 +655,6 @@ static bool nvmtl_has_nvaccel(void)
+@@ -613,14 +660,6 @@ static bool nvmtl_has_nvaccel(void)
  }
  static bool nvmtl_hybrid_state(bool *out_nv_headless)
  {
@@ -89,7 +94,7 @@ index a430174..3938c31 100644
      io_service_t nmx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
      io_service_t xfb = nmx ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XeGfxIntelFramebuffer")) : IO_OBJECT_NULL;
      io_service_t nva = xfb ? IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVAccel")) : IO_OBJECT_NULL;
-@@ -628,7 +662,7 @@ static bool nvmtl_hybrid_state(bool *out_nv_headless)
+@@ -628,7 +667,7 @@ static bool nvmtl_hybrid_state(bool *out_nv_headless)
      if (nva) IOObjectRelease(nva);
      if (xfb) IOObjectRelease(xfb);
      if (nmx) IOObjectRelease(nmx);
@@ -98,7 +103,7 @@ index a430174..3938c31 100644
      return dual;
  }
  static bool nvmtl_gpu_env_allows(uint16_t vendor)
-@@ -653,11 +687,16 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
+@@ -653,11 +692,16 @@ static bool nvmtl_gpu_env_allows(uint16_t vendor)
      // IOAccelerator and dereferences 0x80244(out_dev) without a NULL check. When both displays are online
      // (!nv_headless), expose both GPUs to all user/third-party apps (plus dGPU-listed or OpenGL binaries)
      // while keeping built-in /System & /usr/libexec daemons offloaded onto Intel iGPU.
@@ -119,21 +124,16 @@ index a430174..3938c31 100644
      if (wants_dgpu)
          return (vendor == 0x10de) || (uses_gl && vendor == 0x8086);
      return vendor == 0x8086;
-@@ -717,9 +756,14 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
+@@ -717,9 +761,9 @@ static bool nvmtl_process_is_allowed(uint16_t vendor)
                  nvlog("  NVMTLDriver disabled for WindowServer by /Library/GPUBundles/nvmtl-ws-off");
                  return false;
              }
 -            int hv = 1; size_t hn = sizeof hv;
 -            if (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0 || hv != 0) {
 -                nvlog("  headless NVIDIA GPU: no WindowServer Metal device (nva_hl=%d)", hv);
-+            int hv = 1, piped = 0, nx = 1;
-+            size_t hn = sizeof hv, np = sizeof piped, nn = sizeof nx;
-+            const bool has_pipe = (sysctlbyname("debug.nvaccel_heads_piped", &piped, &np, NULL, 0) == 0 && piped > 0);
 +            const bool live_disp = nvmtl_nv_has_display();
-+            const bool intel_desktop = (sysctlbyname("debug.nmxaccel_headless", &nx, &nn, NULL, 0) == 0 && nx == 0);
-+            if (!live_disp && !has_pipe &&
-+                (intel_desktop || sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) != 0 || hv != 0)) {
-+                nvlog("  headless NVIDIA GPU: no WindowServer Metal device (nva_hl=%d live=0 piped=0 xe=%d)", hv, intel_desktop);
++            if (!live_disp) {
++                nvlog("  headless/unplugged NVIDIA GPU: no live external display for WindowServer");
                  return false;
              }
          } else {
