@@ -1,5 +1,7 @@
 /*
  * xegfx-displayd.m — Unified Hybrid Desktop Display & OLED Manager for WTLIntelGfx
+ * Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause
  *
  * Responsibilities:
  *   1. Multi-Display & Sidecar Mode Guard: preserves physical display resolution & high refresh

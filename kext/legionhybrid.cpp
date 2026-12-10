@@ -4,6 +4,9 @@
 // IOACPIPlatformDevice RTD3 bridge for NVRM's nvrtd3=1 engine (with EC REJF(2) guard, LDIS pre-clear, 2.0s DLLA
 // hardware rollback protection, and post-link config-space readiness polling).
 // <wtl> project: legion-hackintosh | author: watchthelight </wtl>
+// Copyright (c) 2026 watchthelight
+// Copyright (c) 2026 KSLengYu
+// SPDX-License-Identifier: BSD-2-Clause
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>

@@ -1,4 +1,7 @@
 #!/bin/bash
+# LegionHybrid boot-time display/GPU convergence script.
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
 D=/Library/XeGfx/desktop
 RUNS_DIR="${XEGFX_RUNS_DIR:-$D/runs}"

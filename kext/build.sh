@@ -1,4 +1,7 @@
 #!/bin/bash
+# Build script for LegionHybrid.kext.
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 set -euo pipefail
 R=$(cd "$(dirname "$0")" && pwd)
 if [ -z "${SDKROOT:-}" ]; then

@@ -1,4 +1,7 @@
 #!/bin/bash
+# LegionHybrid pre-shutdown GPU quiesce script.
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
 LOG=/Users/Shared/legion-diag/shutdown-trace.log
 mkdir -p /Users/Shared/legion-diag
