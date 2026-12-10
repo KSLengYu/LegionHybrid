@@ -90,6 +90,17 @@ cmd_on() {
     local lsts; lsts=$(cfg_val 0x52 2)
     [ -n "$lsts" ] && [ $(( lsts & 0x2000 )) -eq 0 ] || { echo "ABORT: DLLA already set (LSTS=$lsts)" | tee -a "$LOG"; exit 5; }
 
+    local saved_hwp saved_hwpcheck
+    saved_hwp=$(sysctl -n debug.legioncpu.hwp 2>/dev/null || echo "")
+    saved_hwpcheck=$(sysctl -n debug.legioncpu.hwpcheck 2>/dev/null || echo "")
+    restore_cpupower() {
+        [ -n "${saved_hwpcheck:-}" ] && sysctl -w debug.legioncpu.hwpcheck="$saved_hwpcheck" >/dev/null 2>&1 || true
+        [ -n "${saved_hwp:-}" ] && sysctl -w debug.legioncpu.hwp="$saved_hwp" >/dev/null 2>&1 || true
+    }
+    trap restore_cpupower EXIT
+    [ -n "$saved_hwpcheck" ] && sysctl -w debug.legioncpu.hwpcheck=0 >/dev/null 2>&1 || true
+    [ -n "$saved_hwp" ] && sysctl -w debug.legioncpu.hwp=0 >/dev/null 2>&1 || true
+
     lh ldis 0
     local lctl; lctl=$(cfg_val 0x50 2)
     [ -n "$lctl" ] && [ $(( lctl & 0x0010 )) -eq 0 ] || { echo "ABORT: LDIS clear failed (LCTL=$lctl)" | tee -a "$LOG"; exit 5; }
@@ -135,6 +146,9 @@ cmd_on() {
     if [ "$saved_xeflip" = "1" ]; then
         sysctl -w debug.nvaccel_xeflip=1 >/dev/null 2>&1 || true
     fi
+    sleep 2
+    restore_cpupower
+    trap - EXIT
     if [ "$rc" -eq 0 ]; then
         local j hl iop iok ifail iflips
         for j in $(seq 1 35); do

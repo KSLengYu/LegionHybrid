@@ -181,8 +181,11 @@ if [ "${frames:-0}" -gt 0 ] && [ -n "$latest_run" ] && [ -n "$ws_after" ] && [ "
   esac
   if [ ! -e "$D/hybrid-auto-off" ] && [ -x /usr/local/bin/legion-dgpu ]; then
     sleep 8
+    while [ "$(boot_age_sec)" -lt 85 ]; do
+      sleep 2
+    done
     boot_age=$(boot_age_sec)
-    log "hybrid: xeflip confirmed +8s settle, auto-enabling RTX 5070 at boot_age=${boot_age}s (legion-dgpu on)"
+    log "hybrid: xeflip confirmed + boot_age=${boot_age}s settle, auto-enabling RTX 5070 (legion-dgpu on)"
     if /usr/local/bin/legion-dgpu on >> "$L" 2>&1; then
       sleep 3
       hl=$(sysctl -n debug.nvaccel_headless 2>/dev/null || echo 1)
