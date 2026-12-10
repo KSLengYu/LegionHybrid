@@ -969,6 +969,23 @@ int main(int argc, const char *argv[]) {
         if (argc >= 2 && strcmp(argv[1], "--set-enabled") == 0) {
             return run_set_enabled_subcommand(argc, argv);
         }
+        if (argc >= 2 && strcmp(argv[1], "--wake-d0") == 0) {
+            if (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 3) {
+                io_service_t nvr = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
+                if (nvr) {
+                    io_connect_t conn = IO_OBJECT_NULL;
+                    if (IOServiceOpen(nvr, mach_task_self(), 0, &conn) == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+                        for (int i = 0; i < 60; i++) {
+                            if (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0) break;
+                            usleep(50000);
+                        }
+                        IOServiceClose(conn);
+                    }
+                    IOObjectRelease(nvr);
+                }
+            }
+            return (sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0) ? 0 : 1;
+        }
         if (argc >= 2 && strcmp(argv[1], "--wake-dgpu") == 0) {
             hold_dgpu_awake_for_hotplug(10.0, "CLI --wake-dgpu");
             if (g_rtd3_wake_conn == IO_OBJECT_NULL) return 1;

@@ -14,6 +14,6 @@
 	<key>KeepAlive</key>
 	<true/>
 	<key>ExitTimeOut</key>
-	<integer>5</integer>
+	<integer>8</integer>
 </dict>
 </plist>
