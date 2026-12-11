@@ -40,7 +40,7 @@ sudo bash daemon/install.sh
 - `D3cold` PM-gate 防死锁：**LegionHybrid 0.3.2** 追踪 `gNvPmClosed` / `gNvPmWaited`，当 `WindowServer` 或 `IOSurface` 缓存回收在 `D3cold` 期间进入 `nv_xnu_pm_enter()` 时在 `2.88` 秒内自动唤醒放行（硬件唤醒 `532 ms`），避免触发 `120` 秒 `watchdogd` 超时崩溃。
 - `D3cold` 关机前唤醒：**shutdown-quiesce.sh** 在 `SIGTERM` 检测到 `rtd3=3` 时先执行 `xegfx-displayd --wake-d0`，消除 `186` 秒 `watchdogd` 关机卡死（`D3cold` 下 `shutdown -r now` 约 `37` 秒完成重启）。
 - 基准与压测（`v0.5` 基线）：随航三屏拖动外屏 `198–199 FPS` / 内屏 `163.47 FPS`；Geekbench 7 Metal 核显 `12,075` / RTX 5070 `90,524`；`I-116` 45 秒负载 `23` 轮、`109 W` / `102 °C`，`0` 掉驱动。
-- **xegfx-displayd** 的闲置 `301` 秒 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证。
+- **xegfx-displayd** 的闲置 `0-nit` 熄屏（`debug.xeintelfb_blank=1`）与输入唤醒已在实机验证（原 `301` 秒实测；现默认 `1200` 秒 / 20 分钟，支持 `xeoled_idle=<秒>` `boot-arg` 或 `/Library/XeGfx/desktop/oled-idle-sec` 覆盖）。
 
 ## 已知局限与待验证项
 

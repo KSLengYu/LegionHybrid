@@ -689,13 +689,45 @@ static bool has_display_sleep_assertion(void) {
     return active;
 }
 
+static int read_bootarg_idle_sec(void) {
+    static int cached = -2;
+    if (cached != -2) return cached;
+    cached = -1;
+    char buf[2048];
+    size_t sz = sizeof(buf) - 1;
+    if (sysctlbyname("kern.bootargs", buf, &sz, NULL, 0) != 0 || sz == 0) return cached;
+    buf[sz] = '\0';
+    char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        char *tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+        if (*p) *p++ = '\0';
+        if (strncmp(tok, "xeoled_idle=", 12) == 0) {
+            char *end = NULL;
+            long v = strtol(tok + 12, &end, 10);
+            if (end != tok + 12 && *end == '\0') {
+                if (v < 0) v = 0;
+                if (v > INT_MAX) v = INT_MAX;
+                cached = (int)v;
+            }
+        }
+    }
+    return cached;
+}
+
 static int read_idle_limit_sec(void) {
     FILE *f = fopen(kIdleCfgPath, "r");
-    if (!f) return 300; /* Default 5 minutes OLED burn-in protection */
-    int v = 300;
-    if (fscanf(f, "%d", &v) != 1) v = 300;
-    fclose(f);
-    return v < 0 ? 0 : v;
+    if (f) {
+        int v = -1;
+        int ok = fscanf(f, "%d", &v);
+        fclose(f);
+        if (ok == 1) return v < 0 ? 0 : v;
+    }
+    int bootIdle = read_bootarg_idle_sec();
+    if (bootIdle >= 0) return bootIdle;
+    return 1200; /* Default 20 minutes OLED burn-in protection */
 }
 
 static void set_timer_interval(uint64_t ms) {
@@ -1004,7 +1036,7 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
         trim_log_once();
-        dlog("xegfx-displayd started (boot_age=%lds)", boot_age_sec());
+        dlog("xegfx-displayd started (boot_age=%lds idle_limit=%ds)", boot_age_sec(), read_idle_limit_sec());
 
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);

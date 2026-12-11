@@ -40,7 +40,7 @@ sudo bash daemon/install.sh
 - `D3cold` PM-gate deadlock guard: tracking `gNvPmClosed` / `gNvPmWaited` in **LegionHybrid** `0.3.2` wakes `NVRM` inside `2.88 s` (`532 ms` hardware wake) when `WindowServer` or an `IOSurface` eviction enters `nv_xnu_pm_enter()` during `D3cold`, avoiding the `120 s` `watchdogd` timeout.
 - `D3cold` shutdown guard: **shutdown-quiesce.sh** invokes `xegfx-displayd --wake-d0` on `SIGTERM` when `rtd3=3`, clearing the `186 s` `watchdogd` kernel shutdown stall (`37 s` full `shutdown -r now` turnaround).
 - Benchmarks and stress on **v0.5**: 3-display Sidecar drag `198–199 FPS` (external) / `163.47 FPS` (internal); Geekbench 7 Metal `12,075` (Xe) / `90,524` (RTX 5070); `I-116` 45 s load `23` passes at `109 W` / `102 C` with `0` drops.
-- Idle OLED 0-nit panel blanking (`debug.xeintelfb_blank=1`) verified in **xegfx-displayd** after 301 s idle.
+- Idle OLED 0-nit panel blanking (`debug.xeintelfb_blank=1`) verified in **xegfx-displayd** after 301 s idle (now defaults to `1200` s / 20 min; override via `xeoled_idle=<sec>` boot-arg or `/Library/XeGfx/desktop/oled-idle-sec`).
 
 ## Known issues and limitations
 
