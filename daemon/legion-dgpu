@@ -1,4 +1,7 @@
 #!/bin/bash
+# LegionHybrid dGPU runtime RTD3 / app-preference helper.
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 set -u
 RP01=/_SB/PC00/RP01@60000
 PXSX=/_SB/PC00/RP01@60000/PXSX@0
