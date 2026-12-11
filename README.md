@@ -4,7 +4,7 @@
 
 Dual-GPU display orchestration, `RTD3` (`0 W`), and boot/shutdown daemon for Lenovo Legion Pro 5 (`16IAX10`, Arrow Lake-HX iGPU `8086:7D67` + RTX 5070 Laptop `10de:2D58`) running macOS 26.7.3 (`25G342`) in BIOS Hybrid mode.
 
-Source and build scripts only; no prebuilt `.kext` or Mach-O binaries are included.
+Experimental build under ongoing optimization; some hotplug, wake, and dual-GPU switching paths are still rough around the edges. Source and build scripts only; no prebuilt `.kext` or Mach-O binaries are included.
 
 ## Repository layout
 
