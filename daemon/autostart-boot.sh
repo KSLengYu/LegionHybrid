@@ -34,16 +34,21 @@ parse_etime_sec() {
 }
 
 boot_age_sec() {
-  local etime sec boot_sec now_sec
-  etime=$(ps -o etime= -p 1 2>/dev/null | tr -d "[:space:]")
-  if sec=$(parse_etime_sec "$etime"); then
-    echo "$sec"
+  local mono sec boot_sec now_sec etime
+  mono=$(/usr/bin/perl -MTime::HiRes -e 'print int(Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()))' 2>/dev/null || true)
+  if [[ "$mono" =~ ^[0-9]+$ ]] && [ "$mono" -gt 0 ]; then
+    echo "$mono"
     return 0
   fi
   boot_sec=$(sysctl -n kern.boottime 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="sec" && $(i+1)=="=") {gsub(/[^0-9]/,"",$(i+2)); print $(i+2); exit}}')
   if [[ "$boot_sec" =~ ^[0-9]+$ ]] && [ "$boot_sec" -gt 0 ]; then
     now_sec=$(date +%s)
     echo $((now_sec - boot_sec))
+    return 0
+  fi
+  etime=$(ps -o etime= -p 1 2>/dev/null | tr -d "[:space:]")
+  if sec=$(parse_etime_sec "$etime"); then
+    echo "$sec"
     return 0
   fi
   echo 0
