@@ -284,6 +284,8 @@ static IONotifier *gNvFbPublishNotifier = nullptr;
 static thread_call_t gFbProbeCall = nullptr;
 static thread_call_t gFbArmCall = nullptr;
 static int gFbProbeLeft = 0;
+static int gFbArmRetries = 0;
+static volatile bool gNeedsWakeReflip = false;
 static uint32_t gNhdaSaved[6] = {}; // cmd/cls, bar0, bar1, irq
 static bool gNhdaValid = false;
 static uint32_t gPxsxStdSaved[64] = {};
@@ -387,25 +389,38 @@ static bool kernSysctlSetInt(const char *name, int val)
     return sysctlbyname(name, nullptr, nullptr, &val, sizeof(val)) == 0;
 }
 
-// Resolve NVRMNVDAFramebuffer::hotplugKick() inside NVRMFB's split AuxKC __TEXT segment via MetaClass vtable
-// (__ZNK19NVRMNVDAFramebuffer9MetaClassD1Ev @ 0x1bf0, alloc() @ 0x2430, hotplugKick() @ 0x8c10) + opcode check.
+// Resolve functions inside NVRMFB's split AuxKC __TEXT segment via NVRMNVDAFramebuffer::MetaClass vtable:
+// vt[0]=~MetaClassD1Ev @ 0x1bf0, vt[1]=~MetaClassD0Ev @ 0x283b0, vt[17]=alloc() @ 0x2430.
+static uintptr_t lhResolveNvFbFunc(uintptr_t targetOff, const uint8_t *sig, size_t sigLen, const char *tag)
+{
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy("NVRMNVDAFramebuffer");
+    if (!sym) return 0;
+    const OSMetaClass *meta = OSMetaClass::getMetaClassWithName(sym);
+    sym->release();
+    if (!meta) return 0;
+
+    const uintptr_t *vt = *(const uintptr_t *const *)meta;
+    if (!vt || !vt[0] || !vt[1] || !vt[17]) return 0;
+    const uintptr_t a0  = (uintptr_t)((intptr_t)vt[0]  + ((intptr_t)targetOff - (intptr_t)0x1bf0));
+    const uintptr_t a1  = (uintptr_t)((intptr_t)vt[1]  + ((intptr_t)targetOff - (intptr_t)0x283b0));
+    const uintptr_t a17 = (uintptr_t)((intptr_t)vt[17] + ((intptr_t)targetOff - (intptr_t)0x2430));
+    if (a0 != a1 || a0 != a17) {
+        lhLog("%s: NVRMFB MetaClass offset mismatch (0x%lx/0x%lx/0x%lx)",
+              tag, (unsigned long)a0, (unsigned long)a1, (unsigned long)a17);
+        return 0;
+    }
+    if (sig && sigLen > 0 && memcmp((const void *)a0, sig, sigLen) != 0) {
+        lhLog("%s: NVRMFB prologue signature mismatch @ 0x%lx", tag, (unsigned long)targetOff);
+        return 0;
+    }
+    return a0;
+}
+
 static bool lhKickNvrmHotplug(const char *why)
 {
     if (!gArmed || gRtd3State != 0) return false;
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("NVRMNVDAFramebuffer");
-    if (!sym) return false;
-    const OSMetaClass *meta = OSMetaClass::getMetaClassWithName(sym);
-    sym->release();
-    if (!meta) return false;
-
-    const uintptr_t *vt = *(const uintptr_t *const *)meta;
-    if (!vt || !vt[0] || !vt[17]) return false;
-    const uintptr_t a0  = vt[0]  + (0x8c10u - 0x1bf0u);
-    const uintptr_t a17 = vt[17] + (0x8c10u - 0x2430u);
-    if (a0 != a17) {
-        lhLog("fbprobe(%s): NVRMFB MetaClass offset mismatch (0x%lx vs 0x%lx)", why, (unsigned long)a0, (unsigned long)a17);
-        return false;
-    }
+    const uintptr_t a0 = lhResolveNvFbFunc(0x8c10u, nullptr, 0, "fbprobe");
+    if (!a0) return false;
     const uint8_t *b = (const uint8_t *)a0;
     // Relocation-invariant prologue: cmpq $0, gHotplug(%rip) [48 83 3d .. .. .. .. 00]; je +0x38 [74 38]; push %rbp; mov %rsp,%rbp
     if (!(b[0] == 0x48 && b[1] == 0x83 && b[2] == 0x3d && b[7] == 0x00 &&
@@ -437,18 +452,77 @@ static void lhScheduleFbArm(uint32_t delayMs)
     thread_call_enter_delayed(gFbArmCall, dl);
 }
 
+static bool nvFbOpenedByWindowServer();
+static bool nvFbHasActiveDisplay();
+
 static void fbProbeFire(thread_call_param_t, thread_call_param_t)
 {
     if (gArmed && gRtd3State == 0) {
         lhKickNvrmHotplug("timer");
+        if (gNeedsWakeReflip && nvFbHasActiveDisplay()) {
+            lhScheduleFbArm(600);
+        }
         if (--gFbProbeLeft > 0 && gRtd3State == 0) {
             uint64_t dl = 0;
             clock_interval_to_deadline(2000, kMillisecondScale, &dl);
             thread_call_enter_delayed(gFbProbeCall, dl);
+        } else if (gNeedsWakeReflip || !nvFbOpenedByWindowServer()) {
+            gFbArmRetries = gNeedsWakeReflip ? 6 : 3;
+            lhScheduleFbArm(1200);
         }
     } else {
         gFbProbeLeft = 0;
     }
+}
+
+static bool nvFbHasChildClass(IOService *fb, const char *className)
+{
+    if (!fb) return false;
+    bool found = false;
+    if (OSIterator *cit = fb->getChildIterator(gIOServicePlane)) {
+        while (OSObject *co = cit->getNextObject()) {
+            if (co->metaCast(className)) {
+                found = true;
+                break;
+            }
+        }
+        cit->release();
+    }
+    return found;
+}
+
+static bool nvFbHasDdcConnect(IOService *fb)
+{
+    if (!fb) return false;
+    static const uint8_t kHasDdcSig[20] = {
+        0x55, 0x48, 0x89, 0xe5, 0xf6, 0x87, 0x3c, 0x55, 0x01, 0x00,
+        0x01, 0x75, 0x09, 0xf6, 0x87, 0x10, 0x04, 0x00, 0x00, 0x01
+    };
+    const uintptr_t fn = lhResolveNvFbFunc(0x28830u, kHasDdcSig, sizeof(kHasDdcSig), "hasDDC");
+    if (!fn) return true; // safe fallback if NVRMFB differs
+    using HasDdcFn = bool (*)(IOService *self, int32_t connectIndex);
+    return ((HasDdcFn)fn)(fb, 0);
+}
+
+static bool nvFbIsWedgedZeroHz(IOService *fb)
+{
+    if (!fb) return false;
+    bool wedged = false;
+    if (OSObject *cfgObj = fb->copyProperty("IOFBConfig")) {
+        if (OSDictionary *cfg = OSDynamicCast(OSDictionary, cfgObj)) {
+            if (cfg->getObject("IOFB0Hz") == kOSBooleanTrue) wedged = true;
+        }
+        cfgObj->release();
+    }
+    if (!wedged) {
+        if (OSObject *rmObj = fb->copyProperty("NVRMRefreshModesAdded")) {
+            if (OSNumber *rm = OSDynamicCast(OSNumber, rmObj)) {
+                if (rm->unsigned32BitValue() == 0) wedged = true;
+            }
+            rmObj->release();
+        }
+    }
+    return wedged;
 }
 
 static bool nvFbOpenedByWindowServer()
@@ -461,19 +535,12 @@ static bool nvFbOpenedByWindowServer()
     bool opened = false;
     while (OSObject *o = it->getNextObject()) {
         IOService *fb = OSDynamicCast(IOService, o);
-        if (!fb) continue;
-        if (OSIterator *cit = fb->getChildIterator(gIOServicePlane)) {
-            while (OSObject *co = cit->getNextObject()) {
-                if (co->metaCast("IODisplayConnect") ||
-                    co->metaCast("IOFramebufferSharedUserClient") ||
-                    co->metaCast("IOFramebufferUserClient")) {
-                    opened = true;
-                    break;
-                }
-            }
-            cit->release();
+        if ((nvFbHasChildClass(fb, "IOFramebufferSharedUserClient") ||
+             nvFbHasChildClass(fb, "IOFramebufferUserClient")) &&
+            !nvFbIsWedgedZeroHz(fb)) {
+            opened = true;
+            break;
         }
-        if (opened) break;
     }
     it->release();
     return opened;
@@ -489,20 +556,96 @@ static bool nvFbHasActiveDisplay()
     bool active = false;
     while (OSObject *o = it->getNextObject()) {
         IOService *fb = OSDynamicCast(IOService, o);
-        if (!fb) continue;
-        if (OSIterator *cit = fb->getChildIterator(gIOServicePlane)) {
-            while (OSObject *co = cit->getNextObject()) {
-                if (co->metaCast("IODisplayConnect")) {
-                    active = true;
-                    break;
-                }
-            }
-            cit->release();
+        if (nvFbHasDdcConnect(fb)) {
+            active = true;
+            break;
         }
-        if (active) break;
     }
     it->release();
     return active;
+}
+
+// Clear NVRMFB's stale 0x80002060 / forceEmptyModes (+0x14fbc) and IOGraphics' cached IOFB0Hz=Yes config
+// left behind when display X went away -> setDetailedTimings ran while disconnected -> display X is back.
+static bool lhResetWedgedNvFbIfNeeded()
+{
+    if (!gArmed || gRtd3State != 0) return false;
+    static const uint8_t kSetModeSig[20] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+        0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0xa8, 0x01, 0x00, 0x00
+    };
+    static const uint8_t kSetDtSig[20] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+        0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x38, 0x01, 0x00, 0x00
+    };
+    const uintptr_t pSetDt   = lhResolveNvFbFunc(0x1f8b0u, kSetDtSig, sizeof(kSetDtSig), "recover-dt");
+    const uintptr_t pSetMode = lhResolveNvFbFunc(0x193a0u, kSetModeSig, sizeof(kSetModeSig), "recover-mode");
+
+    OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer");
+    if (!m) return false;
+    OSIterator *it = IOService::getMatchingServices(m);
+    m->release();
+    if (!it) return false;
+
+    bool resetAny = false;
+    while (OSObject *o = it->getNextObject()) {
+        IOService *fb = OSDynamicCast(IOService, o);
+        if (!fb) continue;
+        if (!nvFbHasDdcConnect(fb)) continue;
+        if (!nvFbIsWedgedZeroHz(fb)) continue;
+
+        lhLog("fbprobe: resetting wedged NVRMFramebuffer (IOFB0Hz / 0 NVKMS refresh modes)");
+        IOLog("LegionHybrid: resetting wedged NVRMFramebuffer before Wrangler republish\n");
+        if (pSetDt) {
+            using SetDetailedTimingsFn = IOReturn (*)(IOService *self, OSArray *arr);
+            ((SetDetailedTimingsFn)pSetDt)(fb, nullptr);
+        }
+        if (pSetMode) {
+            using SetDisplayModeFn = IOReturn (*)(IOService *self, int modeId, int depth);
+            ((SetDisplayModeFn)pSetMode)(fb, 1, 0);
+        }
+        fb->removeProperty("IOFBConfig");
+        fb->removeProperty("NVRMRefreshModesAdded");
+        fb->requestProbe(0);
+        resetAny = true;
+    }
+    it->release();
+    return resetAny;
+}
+
+static bool lhReflipNvFbIfNeeded()
+{
+    if (!gArmed || gRtd3State != 0 || !gNeedsWakeReflip) return false;
+    static const uint8_t kReflipSig[20] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+        0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x49, 0x89, 0xfe
+    };
+    const uintptr_t pReflip = lhResolveNvFbFunc(0x0f260u, kReflipSig, sizeof(kReflipSig), "reflip");
+    if (!pReflip) return false;
+
+    OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer");
+    if (!m) return false;
+    OSIterator *it = IOService::getMatchingServices(m);
+    m->release();
+    if (!it) return false;
+
+    using ReflipFn = bool (*)(IOService *self);
+    bool reflit = false;
+    while (OSObject *o = it->getNextObject()) {
+        IOService *fb = OSDynamicCast(IOService, o);
+        if (!fb) continue;
+        if (!nvFbHasChildClass(fb, "IODisplayConnect") || !nvFbHasDdcConnect(fb)) continue;
+        if (!(nvFbHasChildClass(fb, "IOFramebufferSharedUserClient") ||
+              nvFbHasChildClass(fb, "IOFramebufferUserClient"))) continue;
+        if (nvFbIsWedgedZeroHz(fb)) continue;
+
+        bool ok = ((ReflipFn)pReflip)(fb);
+        lhLog("fbprobe: post-wake NVRMNVDAFramebuffer::reflip() -> ok=%d", (int)ok);
+        IOLog("LegionHybrid: post-wake NVRMNVDAFramebuffer::reflip() -> ok=%d\n", (int)ok);
+        if (ok) reflit = true;
+    }
+    it->release();
+    return reflit;
 }
 
 static bool lhFindWranglerNvGpu(IOService **outWrangler, uint16_t *outGpuId, uint32_t *outFbCount)
@@ -676,19 +819,34 @@ static bool lhRepublishWranglerGpu(const char *why, uint16_t overrideGpuId = 0)
 
 static void fbArmFire(thread_call_param_t, thread_call_param_t)
 {
-    if (!gArmed || gRtd3State != 0) return;
+    if (!gArmed || gRtd3State != 0) {
+        gFbArmRetries = 0;
+        return;
+    }
     int pub = 0;
     for (int i = 0; i < 20; i++) {
         pub = kernSysctlGetInt("debug.nvaccel_heads_published", 0);
         if (pub != 0) break;
         IOSleep(50);
     }
-    if (pub == 0) return;
+    if (pub == 0 || !nvFbHasActiveDisplay()) {
+        if (gNvFbSeen && gFbArmRetries-- > 0) {
+            lhScheduleFbArm(2000);
+        } else {
+            if (gNvFbSeen && (gNeedsWakeReflip || !nvFbOpenedByWindowServer())) {
+                lhLog("fbprobe: no active DDC display after retries (pub=0x%x)", pub);
+            }
+            gFbArmRetries = 0;
+        }
+        return;
+    }
 
     const int piped = kernSysctlGetInt("debug.nvaccel_heads_piped", 0);
+    bool didArm = false;
     if ((pub & ~piped) != 0 ||
         kernSysctlGetInt("debug.nvaccel_iop", 0) != 1 ||
         kernSysctlGetInt("debug.nvrmfb_agdc", 0) != 1) {
+        didArm = true;
         kernSysctlSetInt("debug.nvaccelfb", 1);
         kernSysctlSetInt("debug.nvaccelfb", 4);
         kernSysctlSetInt("debug.nvrmfb_agdc_k5", 1);
@@ -702,15 +860,23 @@ static void fbArmFire(thread_call_param_t, thread_call_param_t)
     if (gHookedNva) {
         gHookedNva->removeProperty("NVAccelHeadless");
     }
-    lhLog("fbprobe: armed hot-plugged NVRMNVDAFramebuffer (pub=0x%x piped=0x%x agdc=%d iop=%d)",
-          pub, kernSysctlGetInt("debug.nvaccel_heads_piped", 0),
-          kernSysctlGetInt("debug.nvrmfb_agdc", 0), kernSysctlGetInt("debug.nvaccel_iop", 0));
-    IOLog("LegionHybrid: armed hot-plugged NVRMNVDAFramebuffer (pub=0x%x piped=0x%x)\n",
-          pub, kernSysctlGetInt("debug.nvaccel_heads_piped", 0));
+    if (didArm || !nvFbOpenedByWindowServer()) {
+        lhLog("fbprobe: armed NVRMNVDAFramebuffer (pub=0x%x piped=0x%x agdc=%d iop=%d)",
+              pub, kernSysctlGetInt("debug.nvaccel_heads_piped", 0),
+              kernSysctlGetInt("debug.nvrmfb_agdc", 0), kernSysctlGetInt("debug.nvaccel_iop", 0));
+    }
+
+    if (didArm && kernSysctlGetInt("debug.nvaccel_headless", 0) != 1) {
+        for (int i = 0; i < 12; i++) {
+            if (nvFbOpenedByWindowServer()) break;
+            IOSleep(50);
+        }
+    }
 
     if (!nvFbOpenedByWindowServer()) {
-        IOSleep(120); // allow AppleGPUWrangler workloop to attach NVDADeviceControl + NVRMFramebuffer
-        lhRepublishWranglerGpu("hotplug");
+        bool didReset = lhResetWedgedNvFbIfNeeded();
+        IOSleep(didReset ? 150 : 120); // allow AppleGPUWrangler / IOFB state to settle before republish
+        lhRepublishWranglerGpu(didReset ? "recover" : "hotplug");
         bool opened = false;
         for (int i = 0; i < 20; i++) {
             if (nvFbOpenedByWindowServer()) { opened = true; break; }
@@ -718,20 +884,40 @@ static void fbArmFire(thread_call_param_t, thread_call_param_t)
         }
         lhLog("fbprobe: WindowServer display connect status after republish: opened=%d", (int)opened);
         IOLog("LegionHybrid: WindowServer display connect status after republish: opened=%d\n", (int)opened);
+        if (!opened && gFbArmRetries-- > 0) {
+            lhScheduleFbArm(2000);
+            return;
+        }
     }
+    if (gNeedsWakeReflip) {
+        if (nvFbHasActiveDisplay() && nvFbOpenedByWindowServer() && lhReflipNvFbIfNeeded()) {
+            gNeedsWakeReflip = false;
+        } else if (gFbArmRetries-- > 0) {
+            lhScheduleFbArm(1000);
+            return;
+        }
+    }
+    gFbArmRetries = 0;
 }
 
 static bool lhOnNvFbPublished(void *, void *, IOService *newService, IONotifier *)
 {
     if (!newService || !gArmed) return true;
     gNvFbSeen = true;
-    // Only take over late hot-plug arming when NVAccel booted headless; dual-display cold boot is owned by NVRM::autoGo.
-    if (kernSysctlGetInt("debug.nvaccel_headless", 0) != 1) return true;
     if (IOService *nub = newService->getProvider()) {
         nub->setProperty("connected-displays", 1ULL, 32);
     }
-    lhLog("fbprobe: NVRMNVDAFramebuffer published after headless boot -> arming NVAccel pipe");
-    lhScheduleFbArm(10);
+    const bool headless = (kernSysctlGetInt("debug.nvaccel_headless", 0) == 1);
+    gFbArmRetries = 3;
+    if (headless) {
+        lhLog("fbprobe: NVRMNVDAFramebuffer published after headless boot -> arming NVAccel pipe");
+        lhScheduleFbArm(10);
+    } else {
+        // Non-headless D0 bring-up (external display plugged at boot) is owned by NVRM::autoGo,
+        // but external monitors can pulse HPD during DP wake; verify after 4.5s and recover if wedged.
+        lhLog("fbprobe: NVRMNVDAFramebuffer published (non-headless) -> scheduling 4.5s settle check");
+        lhScheduleFbArm(4500);
+    }
     return true;
 }
 
@@ -959,6 +1145,7 @@ static IOReturn lhRtd3PowerOff()
 
     gRtd3State = 3;
     gRtd3OffCnt++;
+    gNeedsWakeReflip = false;
     lhLog("RTD3 -> D3cold (0W): _DSW + DL23 + POFF + LDIS=1 + GZFD.HTPL complete (off_count=%d)", gRtd3OffCnt);
     IOLog("LegionHybrid: RTD3 -> D3cold (0W) complete (off_count=%d, HPD GPE armed)\n", gRtd3OffCnt);
     IOLockUnlock(gRtd3Lock);
@@ -1093,6 +1280,8 @@ static IOReturn lhRtd3PowerOn()
 
     gRtd3State = 0;
     gRtd3OnCnt++;
+    gNeedsWakeReflip = true;
+    gFbArmRetries = 6;
     lhLog("RTD3 -> D0 awake: LSTS=0x%04x vid=0x%04x in %u ms (on_count=%d)", lsts, vid, wakeMs, gRtd3OnCnt);
     IOLog("LegionHybrid: RTD3 -> D0 awake: LSTS=0x%04x vid=0x%04x in %u ms (on_count=%d)\n", lsts, vid, wakeMs, gRtd3OnCnt);
     lhScheduleFbProbe(4, 1000);
@@ -1642,7 +1831,17 @@ static void command(char *cmd)
         if (!gArmed) lhLog("refused: fbprobe requires legionhybrid=arm");
         else {
             lhKickNvrmHotplug("sysctl");
+            gFbArmRetries = 2;
             lhScheduleFbArm(50);
+        }
+        return;
+    }
+    if (!strcmp(tok[0], "recover")) {
+        if (!gArmed) lhLog("refused: recover requires legionhybrid=arm");
+        else {
+            lhKickNvrmHotplug("recover");
+            gFbArmRetries = 2;
+            lhScheduleFbArm(200);
         }
         return;
     }

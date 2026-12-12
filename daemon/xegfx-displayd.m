@@ -73,6 +73,8 @@ static io_connect_t g_rtd3_wake_conn = IO_OBJECT_NULL;
 static CFAbsoluteTime g_rtd3_wake_started = 0.0;
 static CFAbsoluteTime g_rtd3_wake_until = 0.0;
 static bool g_rtd3_fbprobed = false;
+static CFAbsoluteTime g_wedged_since = 0.0;
+static CFAbsoluteTime g_last_recover_at = 0.0;
 static uint32_t g_last_phys_sig = 0;
 static uid_t g_last_gui_uid = (uid_t)-1;
 static dispatch_source_t g_timer = nil;
@@ -161,25 +163,51 @@ static pid_t find_windowserver_pid(void) {
     return found;
 }
 
+static bool nv_fb_has_child_class(io_service_t fb, const char *className) {
+    bool found = false;
+    io_iterator_t cit = IO_OBJECT_NULL;
+    if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &cit) == KERN_SUCCESS) {
+        for (io_service_t ch; (ch = IOIteratorNext(cit)); IOObjectRelease(ch)) {
+            if (!found && IOObjectConformsTo(ch, className)) found = true;
+        }
+        IOObjectRelease(cit);
+    }
+    return found;
+}
+
+static bool nv_fb_is_wedged(io_service_t fb) {
+    bool wedged = false;
+    CFTypeRef cfg = IORegistryEntryCreateCFProperty(fb, CFSTR("IOFBConfig"), kCFAllocatorDefault, 0);
+    if (cfg) {
+        if (CFGetTypeID(cfg) == CFDictionaryGetTypeID() &&
+            CFDictionaryGetValue((CFDictionaryRef)cfg, CFSTR("IOFB0Hz")) == kCFBooleanTrue) {
+            wedged = true;
+        }
+        CFRelease(cfg);
+    }
+    if (!wedged) {
+        CFTypeRef rm = IORegistryEntryCreateCFProperty(fb, CFSTR("NVRMRefreshModesAdded"), kCFAllocatorDefault, 0);
+        if (rm) {
+            int v = -1;
+            if (CFGetTypeID(rm) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)rm, kCFNumberIntType, &v);
+            CFRelease(rm);
+            if (v == 0) wedged = true;
+        }
+    }
+    return wedged;
+}
+
 static bool nv_has_external_display(void) {
     io_iterator_t fbit = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NVRMNVDAFramebuffer"), &fbit) == KERN_SUCCESS) {
         bool anyFb = false, active = false;
         for (io_service_t fb; (fb = IOIteratorNext(fbit)); IOObjectRelease(fb)) {
             anyFb = true;
-            io_iterator_t cit = IO_OBJECT_NULL;
-            if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &cit) == KERN_SUCCESS) {
-                for (io_service_t conn; (conn = IOIteratorNext(cit)); IOObjectRelease(conn)) {
-                    if (!IOObjectConformsTo(conn, "IODisplayConnect")) continue;
-                    io_iterator_t dit = IO_OBJECT_NULL;
-                    if (IORegistryEntryGetChildIterator(conn, kIOServicePlane, &dit) == KERN_SUCCESS) {
-                        for (io_service_t disp; (disp = IOIteratorNext(dit)); IOObjectRelease(disp)) {
-                            if (IOObjectConformsTo(disp, "IODisplay")) active = true;
-                        }
-                        IOObjectRelease(dit);
-                    }
-                }
-                IOObjectRelease(cit);
+            if (nv_fb_has_child_class(fb, "IODisplayConnect") &&
+                (nv_fb_has_child_class(fb, "IOFramebufferSharedUserClient") ||
+                 nv_fb_has_child_class(fb, "IOFramebufferUserClient")) &&
+                !nv_fb_is_wedged(fb)) {
+                active = true;
             }
         }
         IOObjectRelease(fbit);
@@ -207,6 +235,22 @@ static bool nv_has_external_display(void) {
     }
     IOObjectRelease(it);
     return online;
+}
+
+static bool nv_has_wedged_external_fb(void) {
+    io_iterator_t fbit = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NVRMNVDAFramebuffer"), &fbit) == KERN_SUCCESS) {
+        bool wedged = false;
+        for (io_service_t fb; (fb = IOIteratorNext(fbit)); IOObjectRelease(fb)) {
+            if (nv_fb_has_child_class(fb, "IODisplayConnect") && nv_fb_is_wedged(fb)) {
+                wedged = true;
+                break;
+            }
+        }
+        IOObjectRelease(fbit);
+        return wedged;
+    }
+    return false;
 }
 
 static bool ioreg_has_physical_display(uint32_t vendor, uint32_t model) {
@@ -824,6 +868,21 @@ static void check_hotplug_and_oled(void) {
 
     const bool extNow = nv_has_external_display();
     const long age = boot_age_sec();
+
+    /* Recover if NVRMNVDAFramebuffer wedged in IOFB0Hz=Yes without an active WindowServer shared client */
+    if (!extNow && age >= 85 && sys_get_int("debug.legionhybrid_rtd3_state", 0) == 0 &&
+        nv_has_wedged_external_fb()) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (g_wedged_since <= 0.0) g_wedged_since = now;
+        if ((now - g_wedged_since) >= 3.0 && (now - g_last_recover_at) >= 10.0) {
+            g_last_recover_at = now;
+            if (sys_set_str("debug.legionhybrid", "recover")) {
+                dlog("hotplug: detected wedged IOFB0Hz NVRMFramebuffer -> triggered debug.legionhybrid=recover");
+            }
+        }
+    } else {
+        g_wedged_since = 0.0;
+    }
 
     /* 1. External Display Live Hot-Plug / Unplug zero-copy flip management */
     if (age >= 75) {
